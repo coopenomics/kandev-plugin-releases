@@ -124,12 +124,32 @@ func (p *ReleasesPlugin) loadConfig(ctx context.Context) PluginConfig {
 			if n := intVal(raw, "poll_interval_seconds"); n >= 30 {
 				cfg.PollIntervalSeconds = n
 			}
+			if tok := strVal(raw, "gitea_token"); tok != "" {
+				cfg.GiteaToken = tok
+			}
+			if tok := strVal(raw, "github_token"); tok != "" {
+				cfg.GitHubToken = tok
+			}
 		}
-		if tok, err := host.RevealSecret(ctx, "gitea_token"); err == nil && strings.TrimSpace(tok) != "" {
-			cfg.GiteaToken = strings.TrimSpace(tok)
+		if strings.HasPrefix(cfg.GiteaToken, "$secret:") {
+			if tok, err := host.RevealSecret(ctx, cfg.GiteaToken); err == nil && strings.TrimSpace(tok) != "" {
+				cfg.GiteaToken = strings.TrimSpace(tok)
+			}
 		}
-		if tok, err := host.RevealSecret(ctx, "github_token"); err == nil && strings.TrimSpace(tok) != "" {
-			cfg.GitHubToken = strings.TrimSpace(tok)
+		if cfg.GiteaToken == "" {
+			if tok, ok, err := host.GetSecret(ctx, "gitea_token"); err == nil && ok && strings.TrimSpace(tok) != "" {
+				cfg.GiteaToken = strings.TrimSpace(tok)
+			}
+		}
+		if strings.HasPrefix(cfg.GitHubToken, "$secret:") {
+			if tok, err := host.RevealSecret(ctx, cfg.GitHubToken); err == nil && strings.TrimSpace(tok) != "" {
+				cfg.GitHubToken = strings.TrimSpace(tok)
+			}
+		}
+		if cfg.GitHubToken == "" {
+			if tok, ok, err := host.GetSecret(ctx, "github_token"); err == nil && ok && strings.TrimSpace(tok) != "" {
+				cfg.GitHubToken = strings.TrimSpace(tok)
+			}
 		}
 	}
 	if cfg.GiteaToken == "" {

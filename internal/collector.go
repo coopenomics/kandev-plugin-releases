@@ -424,24 +424,61 @@ func (c *Collector) fetchGiteaLatestReleaseRuns(ctx context.Context, cfg PluginC
 	if _, err := c.giteaGetJSON(ctx, cfg, path, &payload); err != nil {
 		return nil
 	}
-	out := make(map[string]*CIRunInfo)
+	// Aggregate jobs by highest run_number per branch so a skipped downstream job
+	// never masks a failed upstream check job in the same workflow run.
+	type branchAgg struct {
+		runNumber int64
+		info      *CIRunInfo
+	}
+	statusRank := func(st string) int {
+		switch st {
+		case "failure", "timed_out":
+			return 5
+		case "running", "waiting", "queued", "in_progress":
+			return 4
+		case "cancelled":
+			return 3
+		case "success":
+			return 2
+		case "skipped":
+			return 1
+		default:
+			return 0
+		}
+	}
+	agg := make(map[string]*branchAgg)
 	for _, r := range payload.WorkflowRuns {
 		wf := strings.ToLower(r.WorkflowID)
 		if workflowFilter != "" && !strings.Contains(wf, workflowFilter) {
 			continue
 		}
-		if _, exists := out[r.HeadBranch]; exists {
+		st := strings.ToLower(r.Status)
+		cur, exists := agg[r.HeadBranch]
+		if !exists || r.RunNumber > cur.runNumber {
+			agg[r.HeadBranch] = &branchAgg{
+				runNumber: r.RunNumber,
+				info: &CIRunInfo{
+					Workflow:  r.WorkflowID,
+					Status:    st,
+					RunNumber: r.RunNumber,
+					HeadSHA:   shortSHA(r.HeadSHA),
+					Title:     firstLine(r.DisplayTitle),
+					URL:       r.URL,
+					UpdatedAt: r.UpdatedAt,
+				},
+			}
 			continue
 		}
-		out[r.HeadBranch] = &CIRunInfo{
-			Workflow:  r.WorkflowID,
-			Status:    strings.ToLower(r.Status),
-			RunNumber: r.RunNumber,
-			HeadSHA:   shortSHA(r.HeadSHA),
-			Title:     firstLine(r.DisplayTitle),
-			URL:       r.URL,
-			UpdatedAt: r.UpdatedAt,
+		if r.RunNumber == cur.runNumber && statusRank(st) > statusRank(cur.info.Status) {
+			cur.info.Status = st
+			if r.URL != "" {
+				cur.info.URL = r.URL
+			}
 		}
+	}
+	out := make(map[string]*CIRunInfo, len(agg))
+	for br, a := range agg {
+		out[br] = a.info
 	}
 	return out
 }
