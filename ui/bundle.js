@@ -503,7 +503,7 @@
 
       function ReleasesPage() {
         const { matrix, config, loading, error } = useMatrixState();
-        const [filterMode, setFilterMode] = useState("all"); // all | problems
+        const [filterMode, setFilterMode] = useState("prod_apps"); // prod_apps | problems | all
         const [expandedId, setExpandedId] = useState("");
         const [launchTarget, setLaunchTarget] = useState(null); // { comp, contour }
         const [preset, setPreset] = useState("investigate");
@@ -516,6 +516,43 @@
         const [launchErr, setLaunchErr] = useState("");
         const [metricsModal, setMetricsModal] = useState("");
         const [copiedId, setCopiedId] = useState("");
+
+        const buildAllBrief = (m) => {
+          if (!m) return "Нет снимка матрицы релизов";
+          const s = m.summary || {};
+          const lines = [
+            `Сводка: всего=${s.total || 0}, сбои=${s.red_count || 0}, отстают=${s.yellow_count || 0}, синхронно=${s.green_count || 0} | npm mono: latest=${(m.npm && m.npm.latest) || "—"}, dev=${(m.npm && m.npm.dev) || "—"}`,
+          ];
+          const comps = [m.core, ...(m.apps || [])].filter(
+            (c) => c && (c.kind === "core" || (c.dev && c.dev.git_sha) || (c.testnet && c.testnet.catalog_version) || (c.prod && c.prod.catalog_version))
+          );
+          for (const c of comps) {
+            lines.push(`• ${c.title || c.slug} (${c.id}): [${c.overall_color}] dev=${(c.dev && (c.dev.git_version || c.dev.catalog_version)) || "—"} | test=${(c.testnet && (c.testnet.catalog_version || c.testnet.live_version || c.testnet.git_version)) || "—"} | prod=${(c.prod && (c.prod.catalog_version || c.prod.live_version || c.prod.git_version)) || "—"}`);
+          }
+          return lines.join("\n");
+        };
+
+        const openLaunchAll = useCallback(async () => {
+          if (!matrix) return;
+          setLaunchTarget({
+            comp: {
+              id: "all",
+              title: "Все релизы (ядро + приложения)",
+              summary_brief: buildAllBrief(matrix),
+            },
+            contour: "all",
+          });
+          setPreset("audit_all");
+          setUserNote("");
+          setLaunchErr("");
+          setRepoId("");
+          if (!catalogData) {
+            try {
+              const c = await callAction("releases.catalog");
+              setCatalogData(c);
+            } catch (_) {}
+          }
+        }, [matrix, catalogData]);
 
         const openLaunch = useCallback(
           async (comp, contour) => {
@@ -601,6 +638,15 @@
           const list = [matrix.core, ...(matrix.apps || [])];
           if (filterMode === "problems") {
             return list.filter((c) => c.needs_action || c.overall_color === "red" || c.overall_color === "yellow");
+          }
+          if (filterMode === "prod_apps") {
+            return list.filter(
+              (c) =>
+                c.kind === "core" ||
+                (c.dev && c.dev.git_sha) ||
+                (c.testnet && c.testnet.catalog_version) ||
+                (c.prod && c.prod.catalog_version)
+            );
           }
           return list;
         }, [matrix, filterMode]);
@@ -866,13 +912,23 @@
               { className: "kpr-actions" },
               h(
                 "button",
+                {
+                  className: "kpr-btn kpr-btn-primary",
+                  disabled: !matrix,
+                  onClick: openLaunchAll,
+                  title: "Передать полный контекст матрицы одному агенту для вывода, что обновлять и как, а что нет",
+                },
+                "Анализ всех релизов агентом"
+              ),
+              h(
+                "button",
                 { className: "kpr-btn", onClick: openMetrics },
                 "Метрики Prometheus"
               ),
               h(
                 "button",
                 {
-                  className: "kpr-btn kpr-btn-primary",
+                  className: "kpr-btn",
                   disabled: loading,
                   onClick: () => store.load(true),
                 },
@@ -908,26 +964,34 @@
                       ? h("span", { className: "kpr-pill kpr-pill-blue" }, `В сборке: ${matrix.summary.blue_count}`)
                       : null
                   ),
-                  h(
-                    "div",
-                    { className: "kpr-pills" },
                     h(
-                      "button",
-                      {
-                        className: `kpr-btn kpr-btn-sm ${filterMode === "all" ? "kpr-btn-primary" : ""}`,
-                        onClick: () => setFilterMode("all"),
-                      },
-                      "Все"
-                    ),
-                    h(
-                      "button",
-                      {
-                        className: `kpr-btn kpr-btn-sm ${filterMode === "problems" ? "kpr-btn-primary" : ""}`,
-                        onClick: () => setFilterMode("problems"),
-                      },
-                      "Только проблемы и отставания"
+                      "div",
+                      { className: "kpr-pills" },
+                      h(
+                        "button",
+                        {
+                          className: `kpr-btn kpr-btn-sm ${filterMode === "prod_apps" ? "kpr-btn-primary" : ""}`,
+                          onClick: () => setFilterMode("prod_apps"),
+                        },
+                        "Рабочие"
+                      ),
+                      h(
+                        "button",
+                        {
+                          className: `kpr-btn kpr-btn-sm ${filterMode === "problems" ? "kpr-btn-primary" : ""}`,
+                          onClick: () => setFilterMode("problems"),
+                        },
+                        "Только проблемы и отставания"
+                      ),
+                      h(
+                        "button",
+                        {
+                          className: `kpr-btn kpr-btn-sm ${filterMode === "all" ? "kpr-btn-primary" : ""}`,
+                          onClick: () => setFilterMode("all"),
+                        },
+                        "Все (с dev-песочницей)"
+                      )
                     )
-                  )
                 )
               : null,
             h(
@@ -992,6 +1056,9 @@
                     h(
                       "select",
                       { className: "kpr-select", value: preset, onChange: (e) => setPreset(e.target.value) },
+                      launchTarget.comp.id === "all"
+                        ? h("option", { value: "audit_all" }, "Общий разбор: что обновлять и как, а что нет")
+                        : null,
                       h("option", { value: "investigate" }, "Разобраться, почему не выкатилось (CI / дрейф)"),
                       h("option", { value: "promote_testnet" }, "Выкатить в testnet"),
                       h("option", { value: "promote_prod" }, "Выкатить в prod"),

@@ -84,3 +84,85 @@ func TestEvaluateMatrix_FourSilentFailuresAndPrometheus(t *testing.T) {
 		}
 	}
 }
+
+func TestEvaluateMatrix_LocalDevAndAuditAll(t *testing.T) {
+	now := time.Date(2026, 12, 18, 13, 0, 0, 0, time.UTC)
+	m := &ReleaseMatrix{
+		GeneratedAt: now,
+		Npm:         NpmDistTags{Latest: "3.2.23", Dev: "3.2.24-dev.114"},
+		Core: ComponentRelease{
+			ID: "mono", Kind: "core", Slug: "mono", RepoName: "mono", Title: "Ядро mono",
+			Dev:     ContourState{Contour: "dev", Branch: "dev", GitVersion: "3.2.23", GitSHA: "aaaa", GitCommitMessage: "feat: real work"},
+			Testnet: ContourState{Contour: "testnet", Branch: "testnet", GitVersion: "3.2.23", GitSHA: "bbbb", LiveVersion: "3.2.23"},
+			Prod:    ContourState{Contour: "prod", Branch: "main", GitVersion: "3.2.23", GitSHA: "bbbb", LiveVersion: "3.2.23"},
+		},
+		Apps: []ComponentRelease{
+			{
+				// Released straight from local dev mode to testnet & prod (local dev catalog still has older -dev build, dev branch only has sdk bot bump).
+				ID: "@voskhod/marketplace", Kind: "app", Slug: "marketplace", RepoName: "app-marketplace", Title: "Стол заказов",
+				Dev:     ContourState{Contour: "dev", Branch: "dev", GitVersion: "0.2.35", GitSHA: "devsha1", GitCommitMessage: "chore(deps): пакеты mono 3.2.24-dev.114", CatalogVersion: "0.2.30-dev.313"},
+				Testnet: ContourState{Contour: "testnet", Branch: "testnet", GitVersion: "0.2.35", GitSHA: "testsha1", CatalogVersion: "0.2.35"},
+				Prod:    ContourState{Contour: "prod", Branch: "main", GitVersion: "0.2.35", GitSHA: "testsha1", CatalogVersion: "0.2.35"},
+				DevSDKDeps: []DevSDKDependency{
+					{Branch: "dev", File: "backend/package.json", Package: "@coopenomics/extension-sdk", Version: "3.2.24-dev.114"},
+				},
+			},
+			{
+				// Local dev catalog has next-patch -dev.N while git is same base version and only sdk bot bumped dev.
+				ID: "@voskhod/autoboard", Kind: "app", Slug: "autoboard", RepoName: "app-autoboard", Title: "Совет",
+				Dev:     ContourState{Contour: "dev", Branch: "dev", GitVersion: "0.1.12", GitSHA: "devsha2", GitCommitMessage: "chore(deps): пакеты mono 3.2.24-dev.114", CatalogVersion: "0.1.13-dev.126"},
+				Testnet: ContourState{Contour: "testnet", Branch: "testnet", GitVersion: "0.1.12", GitSHA: "testsha2", CatalogVersion: "0.1.12"},
+				Prod:    ContourState{Contour: "prod", Branch: "main", GitVersion: "0.1.12", GitSHA: "testsha2", CatalogVersion: "0.1.12"},
+			},
+			{
+				// Real unreleased feature commit on dev -> yellow.
+				ID: "@voskhod/chatcoop", Kind: "app", Slug: "chatcoop", RepoName: "app-chatcoop", Title: "Стол связи",
+				Dev:     ContourState{Contour: "dev", Branch: "dev", GitVersion: "0.1.19", GitSHA: "devsha3", GitCommitMessage: "feat: новая кнопка в чате", CatalogVersion: "0.1.20-dev.10"},
+				Testnet: ContourState{Contour: "testnet", Branch: "testnet", GitVersion: "0.1.19", GitSHA: "testsha3", CatalogVersion: "0.1.19"},
+				Prod:    ContourState{Contour: "prod", Branch: "main", GitVersion: "0.1.19", GitSHA: "testsha3", CatalogVersion: "0.1.19"},
+			},
+			{
+				// Dev-only sandbox fixture -> gray, not counted as green.
+				ID: "@voskhod/testapp1", Kind: "app", Slug: "testapp1", RepoName: "app-testapp1", Title: "testapp1",
+				Dev:     ContourState{Contour: "dev", Branch: "dev", CatalogVersion: "0.1.0"},
+				Testnet: ContourState{Contour: "testnet", Branch: "testnet"},
+				Prod:    ContourState{Contour: "prod", Branch: "main"},
+			},
+		},
+	}
+
+	EvaluateMatrix(context.Background(), nil, m, now)
+
+	if m.Apps[0].Dev.Color != ColorGreen || m.Apps[0].OverallColor != ColorGreen {
+		t.Fatalf("marketplace with local -dev older build and bot bump should be green, got dev=%s overall=%s reason=%s", m.Apps[0].Dev.Color, m.Apps[0].OverallColor, m.Apps[0].Dev.Reason)
+	}
+	if m.Apps[0].NeedsAction {
+		t.Fatalf("marketplace with only info dev_sdk_waiting_core should not set NeedsAction")
+	}
+	if m.Apps[1].Dev.Color != ColorGreen || m.Apps[1].OverallColor != ColorGreen {
+		t.Fatalf("autoboard with local -dev prerelease and bot bump should be green, got dev=%s overall=%s", m.Apps[1].Dev.Color, m.Apps[1].OverallColor)
+	}
+	if m.Apps[2].Dev.Color != ColorYellow {
+		t.Fatalf("chatcoop with real feature commit on dev should be yellow, got %s", m.Apps[2].Dev.Color)
+	}
+	if m.Apps[3].Dev.Color != ColorGray || m.Apps[3].OverallColor != ColorGray {
+		t.Fatalf("dev-only sandbox fixture should be gray, got dev=%s overall=%s", m.Apps[3].Dev.Color, m.Apps[3].OverallColor)
+	}
+	if m.Summary.GreenCount != 2 {
+		t.Fatalf("expected 2 green components (marketplace, autoboard), got %d", m.Summary.GreenCount)
+	}
+
+	prompt := buildAuditAllPrompt(m, LaunchAgentRequest{TargetID: "all", Preset: "audit_all", UserNote: "Дай план на вечер"})
+	for _, want := range []string{"Полный снимок матрицы релизов", "@voskhod/marketplace", "@voskhod/chatcoop", "@voskhod/testapp1", "Дай план на вечер", "Что обновлять не требуется"} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("audit_all prompt missing %q", want)
+		}
+	}
+
+	// Ensure UTF-8 rune truncation in firstLine never produces invalid UTF-8.
+	longRu := strings.Repeat("Кириллица ", 20)
+	trimmed := firstLine(longRu)
+	if !strings.HasSuffix(trimmed, "…") || len([]rune(trimmed)) != 121 {
+		t.Fatalf("unexpected rune truncation: len=%d val=%q", len([]rune(trimmed)), trimmed)
+	}
+}

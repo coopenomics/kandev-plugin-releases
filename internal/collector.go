@@ -777,8 +777,9 @@ func firstLine(s string) string {
 	if idx := strings.IndexByte(s, '\n'); idx != -1 {
 		s = s[:idx]
 	}
-	if len(s) > 120 {
-		s = s[:120] + "…"
+	runes := []rune(s)
+	if len(runes) > 120 {
+		return string(runes[:120]) + "…"
 	}
 	return s
 }
