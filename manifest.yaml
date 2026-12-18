@@ -1,0 +1,150 @@
+id: "kandev-plugin-releases"
+api_version: 2
+version: "0.1.0"
+display_name: "Релизы"
+description: "Контроль релизов ядра mono и приложений каталога по контурам dev / testnet / prod, диагностика блокеров, MCP-контекст, метрики Prometheus и запуск агентов."
+author: "coopenomics"
+categories: ["tools", "analytics"]
+repo_url: "https://github.com/coopenomics/kandev-plugin-releases"
+min_kandev_version: "v0.109.0"
+
+runtime:
+  type: binary
+  executables:
+    linux-amd64: "server/plugin-linux-amd64"
+
+capabilities:
+  state: true
+  secrets: true
+  api_read:
+    - "tasks"
+    - "workspaces"
+    - "workflows"
+    - "repositories"
+    - "agent_profiles"
+  api_write:
+    - "tasks"
+
+config_schema:
+  type: object
+  properties:
+    gitea_token:
+      type: string
+      secret: true
+      title: "Gitea read-only токен"
+      description: "Токен доступа только на чтение для git.coopenomics.world (приватные репозитории C9S/app-* и статусы Actions)."
+    gitea_base_url:
+      type: string
+      default: "https://git.coopenomics.world"
+      title: "Gitea URL"
+      description: "Базовый URL сервера Gitea."
+    gitea_org:
+      type: string
+      default: "C9S"
+      title: "Организация Gitea"
+      description: "Организация с репозиториями mono и app-*."
+    catalog_dev_url:
+      type: string
+      default: "https://catalog-dev.blago.coop"
+      title: "URL dev-каталога"
+    catalog_test_url:
+      type: string
+      default: "https://catalog-test.blago.coop"
+      title: "URL testnet-каталога"
+    catalog_prod_url:
+      type: string
+      default: "https://catalog.blago.coop"
+      title: "URL prod-каталога"
+    core_testnet_url:
+      type: string
+      default: "https://testnet.coopenomics.world"
+      title: "Эталонный узел mono (testnet)"
+    core_prod_url:
+      type: string
+      default: "https://лк.цифровой-кооператив.рф"
+      title: "Эталонный узел mono (prod)"
+    github_repo:
+      type: string
+      default: "coopenomics/mono"
+      title: "GitHub-репозиторий mono (ворота blackbox)"
+    github_token:
+      type: string
+      secret: true
+      title: "GitHub read-only токен (опционально)"
+      description: "Повышает лимит запросов GitHub API для чтения ворот blackbox.yaml."
+    prometheus_textfile_path:
+      type: string
+      default: "/var/lib/node_exporter/textfile_collector/blago_releases.prom"
+      title: "Путь textfile Prometheus"
+      description: "Атомарно обновляемый .prom-файл для node_exporter и правил тревог Alertmanager."
+    poll_interval_seconds:
+      type: integer
+      default: 180
+      title: "Интервал опроса (сек)"
+
+actions:
+  - key: "releases.snapshot"
+    scope: "workspace"
+    access: "authenticated"
+    max_body_bytes: 16384
+  - key: "releases.refresh"
+    scope: "workspace"
+    access: "authenticated"
+    max_body_bytes: 16384
+  - key: "releases.item"
+    scope: "workspace"
+    access: "authenticated"
+    max_body_bytes: 16384
+  - key: "releases.catalog"
+    scope: "workspace"
+    access: "authenticated"
+    max_body_bytes: 16384
+  - key: "releases.launch_agent"
+    scope: "workspace"
+    access: "authenticated"
+    max_body_bytes: 65536
+  - key: "releases.metrics"
+    scope: "workspace"
+    access: "authenticated"
+    max_body_bytes: 16384
+
+agent_tools:
+  - name: "releases_get_matrix"
+    description: "Get the full live release matrix for mono core and all catalog apps across dev, testnet, and prod with traffic-light colors, CI statuses, blockers, and active drifts."
+    surfaces: ["kanban-task", "automation", "coordinator"]
+    invocation_scope: "instance"
+    annotations:
+      read_only_hint: true
+    input_schema:
+      type: object
+      properties:
+        only_problems:
+          type: boolean
+          description: "If true, return only components with red/yellow status or active blockers."
+        refresh:
+          type: boolean
+          description: "If true, force a live poll before returning."
+  - name: "releases_get_item"
+    description: "Get complete diagnostic details for one release target (e.g. 'mono', 'chatcoop', '@voskhod/chatcoop'): Git branches, catalog versions, live /version, CI run URLs, -dev SDK blockers, and moderation status."
+    surfaces: ["kanban-task", "automation", "coordinator"]
+    invocation_scope: "instance"
+    annotations:
+      read_only_hint: true
+    input_schema:
+      type: object
+      required: ["target"]
+      properties:
+        target:
+          type: string
+          description: "Target identifier: 'mono', short app name (e.g. 'chatcoop'), or full package_id ('@voskhod/chatcoop')."
+        refresh:
+          type: boolean
+          description: "If true, force a live poll before returning."
+
+ui:
+  bundle: "/ui/bundle.js"
+  pages:
+    - key: "releases-main"
+      surface: "main-nav"
+      path: "/releases"
+      title: "Релизы"
