@@ -26,9 +26,14 @@ func (p *ReleasesPlugin) LaunchAgent(ctx context.Context, workspaceID string, re
 	if matrix == nil {
 		return nil, errors.New("снимок релизов ещё не собран — обновите экран и повторите")
 	}
-	target := findComponent(matrix, req.TargetID)
-	if target == nil {
-		return nil, fmt.Errorf("компонент %q не найден в матрице релизов", req.TargetID)
+
+	isAuditAll := req.TargetID == "all" || req.Preset == "audit_all"
+	var target *ComponentRelease
+	if !isAuditAll {
+		target = findComponent(matrix, req.TargetID)
+		if target == nil {
+			return nil, fmt.Errorf("компонент %q не найден в матрице релизов", req.TargetID)
+		}
 	}
 
 	workflowID := strings.TrimSpace(req.WorkflowID)
@@ -48,7 +53,7 @@ func (p *ReleasesPlugin) LaunchAgent(ctx context.Context, workspaceID string, re
 	}
 
 	repoID := strings.TrimSpace(req.RepositoryID)
-	if repoID == "" {
+	if repoID == "" && target != nil {
 		repos, _, _ := host.Repositories().List(ctx, workspaceID, pluginsdk.Page{Limit: 200})
 		repoID = matchWorkspaceRepo(repos, target)
 	}
@@ -57,8 +62,16 @@ func (p *ReleasesPlugin) LaunchAgent(ctx context.Context, workspaceID string, re
 		taskRepos = append(taskRepos, pluginsdk.PluginTaskRepository{RepositoryID: repoID})
 	}
 
-	title := buildLaunchTitle(target, req)
-	desc := buildLaunchPrompt(matrix, target, req)
+	var title, desc string
+	metaTarget := "all"
+	if isAuditAll {
+		title = "[Релиз] Общий разбор и план обновлений"
+		desc = buildAuditAllPrompt(matrix, req)
+	} else {
+		metaTarget = target.ID
+		title = buildLaunchTitle(target, req)
+		desc = buildLaunchPrompt(matrix, target, req)
+	}
 
 	input := pluginsdk.CreateTaskInput{
 		WorkspaceID:  workspaceID,
@@ -68,8 +81,7 @@ func (p *ReleasesPlugin) LaunchAgent(ctx context.Context, workspaceID string, re
 		StartAgent:   true,
 		Repositories: taskRepos,
 		Metadata: map[string]any{
-			"source":          "kandev-plugin-releases",
-			"release_target":  target.ID,
+			"release_target":  metaTarget,
 			"release_contour": req.Contour,
 			"release_preset":  req.Preset,
 		},
@@ -195,6 +207,86 @@ func buildLaunchPrompt(m *ReleaseMatrix, target *ComponentRelease, req LaunchAge
 	default:
 		b.WriteString("Изучи контекст выше и выполни указание владельца. Для актуальных данных используй MCP-инструменты `releases_get_matrix` и `releases_get_item`.\n")
 	}
+
+	if note := strings.TrimSpace(req.UserNote); note != "" {
+		fmt.Fprintf(&b, "\n### Указание владельца\n%s\n", note)
+	}
+	return b.String()
+}
+
+func buildAuditAllPrompt(m *ReleaseMatrix, req LaunchAgentRequest) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "## Полный снимок матрицы релизов (%s)\n\n", m.GeneratedAt.Format("2006-01-02 15:04 UTC"))
+	fmt.Fprintf(&b, "- **Сводка:** всего=%d | сбои(red)=%d | отстают(yellow)=%d | синхронно(green)=%d | в сборке(blue)=%d | активных блокеров=%d\n",
+		m.Summary.Total, m.Summary.RedCount, m.Summary.YellowCount, m.Summary.GreenCount, m.Summary.BlueCount, m.Summary.BlockedCount)
+	fmt.Fprintf(&b, "- **npm ядра mono:** latest=`%s`, dev=`%s`\n", dash(m.Npm.Latest), dash(m.Npm.Dev))
+	for _, cat := range m.Catalogs {
+		fmt.Fprintf(&b, "- **Каталог %s** (%s): статус=`%s`, приложений=%d", cat.Contour, cat.URL, cat.Status, cat.ItemCount)
+		if cat.Error != "" {
+			fmt.Fprintf(&b, " (ошибка: %s)", cat.Error)
+		}
+		b.WriteByte('\n')
+	}
+	if len(m.Warnings) > 0 {
+		b.WriteString("\n### Предупреждения сборщика\n")
+		for _, w := range m.Warnings {
+			fmt.Fprintf(&b, "- %s\n", w)
+		}
+	}
+
+	writeComp := func(c ComponentRelease) {
+		fmt.Fprintf(&b, "\n#### %s (`%s`, `%s`) — общий статус: `%s`\n", c.Title, c.ID, c.RepoName, c.OverallColor)
+		for _, cs := range []ContourState{c.Dev, c.Testnet, c.Prod} {
+			fmt.Fprintf(&b, "- **%s** (`%s`, `%s`): git=`%s` (`%s`), кат=`%s`, узел=`%s` — %s",
+				cs.Contour, cs.Branch, cs.Color, dash(cs.GitVersion), dash(cs.GitSHA), dash(cs.CatalogVersion), dash(cs.LiveVersion), cs.Reason)
+			if cs.GitCommitMessage != "" && cs.Contour == "dev" {
+				fmt.Fprintf(&b, " | последний коммит: `%s`", cs.GitCommitMessage)
+			}
+			if cs.LatestCI != nil {
+				fmt.Fprintf(&b, " | CI `%s` #%d=`%s` (%s)", cs.LatestCI.Workflow, cs.LatestCI.RunNumber, cs.LatestCI.Status, cs.LatestCI.URL)
+			}
+			if cs.ModerationPending != "" {
+				fmt.Fprintf(&b, " | модерация `SUBMITTED`: `%s`", cs.ModerationPending)
+			}
+			b.WriteByte('\n')
+		}
+		if len(c.Blockers) > 0 {
+			for _, bl := range c.Blockers {
+				fmt.Fprintf(&b, "  - Блокер [%s]: **%s** — %s\n", bl.Severity, bl.Label, bl.Details)
+			}
+		}
+		if len(c.DevSDKDeps) > 0 {
+			var deps []string
+			for _, d := range c.DevSDKDeps {
+				deps = append(deps, fmt.Sprintf("[%s] %s=%s", d.Branch, d.Package, d.Version))
+			}
+			fmt.Fprintf(&b, "  - `-dev` зависимости mono: %s\n", strings.Join(deps, ", "))
+		}
+	}
+
+	b.WriteString("\n### Ядро\n")
+	writeComp(m.Core)
+
+	b.WriteString("\n### Приложения каталога\n")
+	var devOnly []string
+	for _, app := range m.Apps {
+		if app.Dev.GitSHA == "" && app.Testnet.CatalogVersion == "" && app.Prod.CatalogVersion == "" {
+			devOnly = append(devOnly, fmt.Sprintf("%s (%s)", app.ID, dash(app.Dev.CatalogVersion)))
+			continue
+		}
+		writeComp(app)
+	}
+	if len(devOnly) > 0 {
+		fmt.Fprintf(&b, "\n*Только в dev-каталоге (без репо/testnet/prod):* %s\n", strings.Join(devOnly, ", "))
+	}
+
+	b.WriteString("\n### Задача агенту\n")
+	b.WriteString("1. Проанализируй всю картину релизов по ядру `mono` и всем приложениям каталога выше (при необходимости освежи данные через MCP-инструмент `releases_get_matrix` или детали конкретного репо через `releases_get_item`).\n")
+	b.WriteString("2. Сформируй для владельца чёткий структурированный вывод из трёх блоков:\n")
+	b.WriteString("   - **Что срочно починить** (упавший CI, рассинхрон git ≠ каталог или узел `/version`, блокер `-dev` SDK в `main`).\n")
+	b.WriteString("   - **Что следует обновлять и в каком порядке** (с учётом связки ядро `mono` → npm SDK → приложения, плюс конкретный способ/команды для каждого пункта).\n")
+	b.WriteString("   - **Что обновлять не требуется** (компоненты, которые уже синхронно работают в `testnet` и `prod`; локальные `-dev` отличия в dev-каталоге при совпадении `testnet`/`prod` считать нормой).\n")
+	b.WriteString("3. Не запускай выкатки и правки самостоятельно до подтверждения владельца (если в его указании ниже не сказано выполнить релиз сразу).\n")
 
 	if note := strings.TrimSpace(req.UserNote); note != "" {
 		fmt.Fprintf(&b, "\n### Указание владельца\n%s\n", note)

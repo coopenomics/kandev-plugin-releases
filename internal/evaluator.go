@@ -64,14 +64,23 @@ func EvaluateMatrix(ctx context.Context, store *Store, m *ReleaseMatrix, now tim
 			sum.YellowCount++
 		case ColorBlue:
 			sum.BlueCount++
-		default:
+		case ColorGreen:
 			sum.GreenCount++
 		}
-		if len(c.Blockers) > 0 {
+		if hasActiveBlocker(c.Blockers) {
 			sum.BlockedCount++
 		}
 	}
 	m.Summary = sum
+}
+
+func hasActiveBlocker(blockers []Blocker) bool {
+	for _, bl := range blockers {
+		if bl.Severity == "critical" || bl.Severity == "warning" {
+			return true
+		}
+	}
+	return false
 }
 
 func driftKey(id, contour, kind string) string {
@@ -209,12 +218,23 @@ func evaluateApp(app *ComponentRelease, npm NpmDistTags, firstSeen map[string]ti
 			if devVer == "" {
 				cs.Color = ColorGray
 				cs.Reason = "Нет данных dev"
+			} else if testVer == "" && prodVer == "" && app.Dev.GitSHA == "" {
+				cs.Color = ColorGray
+				cs.Reason = "Только в dev-каталоге"
 			} else if isDevAhead(app) {
 				cs.Color = ColorYellow
 				cs.Reason = "Есть правки в dev, не выкачено в testnet"
 			} else {
 				cs.Color = ColorGreen
-				cs.Reason = "Синхронизировано с testnet"
+				remoteVer := testVer
+				if remoteVer == "" {
+					remoteVer = prodVer
+				}
+				if cs.CatalogVersion != "" && remoteVer != "" && normalizeVer(cs.CatalogVersion) != normalizeVer(remoteVer) {
+					cs.Reason = fmt.Sprintf("Актуально (локально %s, удалённо %s)", cs.CatalogVersion, remoteVer)
+				} else {
+					cs.Reason = "Синхронизировано с testnet"
+				}
 			}
 		case "testnet":
 			if testVer == "" {
@@ -269,23 +289,83 @@ func evaluateApp(app *ComponentRelease, npm NpmDistTags, firstSeen map[string]ti
 	}
 
 	app.OverallColor = worstColor(app.Dev.Color, app.Testnet.Color, app.Prod.Color)
-	app.NeedsAction = app.OverallColor == ColorRed || app.OverallColor == ColorYellow || len(app.Blockers) > 0
+	app.NeedsAction = app.OverallColor == ColorRed || app.OverallColor == ColorYellow || hasActiveBlocker(app.Blockers)
 	app.SummaryBrief = buildSummaryBrief(app)
 }
 
 func isDevAhead(app *ComponentRelease) bool {
-	if app.Dev.GitSHA != "" && app.Testnet.GitSHA != "" && app.Dev.GitSHA != app.Testnet.GitSHA {
-		return true
+	remoteVer := effectiveAppVer(&app.Testnet)
+	if remoteVer == "" {
+		remoteVer = effectiveAppVer(&app.Prod)
 	}
-	if app.Dev.CatalogVersion != "" && strings.Contains(app.Dev.CatalogVersion, "-dev.") {
-		// Compare base semver against testnet catalog/git version.
-		baseDev := strings.SplitN(normalizeVer(app.Dev.CatalogVersion), "-", 2)[0]
-		testBase := normalizeVer(effectiveAppVer(&app.Testnet))
-		if testBase != "" && baseDev != testBase {
+
+	// If dev git version is strictly ahead of testnet/prod by base semver, dev has an unreleased version.
+	if app.Dev.GitVersion != "" && remoteVer != "" {
+		if cmp := compareBaseSemver(app.Dev.GitVersion, remoteVer); cmp > 0 {
+			return true
+		}
+	}
+
+	// If dev branch has commits ahead of testnet that are NOT just automated mono -dev SDK bumps.
+	if app.Dev.GitSHA != "" && app.Testnet.GitSHA != "" && app.Dev.GitSHA != app.Testnet.GitSHA {
+		if !isAutoDepsBotCommit(app.Dev.GitCommitMessage) {
+			return true
+		}
+	}
+
+	// Local dev catalog can hold a -dev prerelease or an older build when a release went straight
+	// from local dev mode to testnet/prod — that is normal (green), not drift or lag.
+	// Only flag if dev catalog has a non-dev stable version strictly newer than remote.
+	if app.Dev.CatalogVersion != "" && remoteVer != "" && !strings.Contains(app.Dev.CatalogVersion, "-dev") {
+		if compareBaseSemver(app.Dev.CatalogVersion, remoteVer) > 0 {
 			return true
 		}
 	}
 	return false
+}
+
+func isAutoDepsBotCommit(msg string) bool {
+	low := strings.ToLower(strings.TrimSpace(msg))
+	return strings.HasPrefix(low, "chore(deps):") || strings.HasPrefix(low, "chore(sdk):")
+}
+
+func baseSemver(v string) string {
+	v = normalizeVer(v)
+	if idx := strings.IndexAny(v, "-+"); idx != -1 {
+		v = v[:idx]
+	}
+	return v
+}
+
+func compareBaseSemver(a, b string) int {
+	pa := parseSemverParts(baseSemver(a))
+	pb := parseSemverParts(baseSemver(b))
+	for i := 0; i < 3; i++ {
+		if pa[i] < pb[i] {
+			return -1
+		}
+		if pa[i] > pb[i] {
+			return 1
+		}
+	}
+	return 0
+}
+
+func parseSemverParts(v string) [3]int {
+	var out [3]int
+	parts := strings.Split(v, ".")
+	for i := 0; i < 3 && i < len(parts); i++ {
+		var n int
+		for _, ch := range parts[i] {
+			if ch >= '0' && ch <= '9' {
+				n = n*10 + int(ch-'0')
+			} else {
+				break
+			}
+		}
+		out[i] = n
+	}
+	return out
 }
 
 func effectiveAppVer(cs *ContourState) string {
