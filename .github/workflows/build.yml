@@ -58,6 +58,15 @@ jobs:
           sha256sum "kandev-plugin-releases-${VERSION}.tar.gz" > "kandev-plugin-releases-${VERSION}.tar.gz.sha256"
           sha256sum kandev-plugin-releases-linux-amd64.tar.gz > kandev-plugin-releases-linux-amd64.tar.gz.sha256
 
+      - name: Upload bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kandev-plugin-releases-linux-amd64
+          path: |
+            plugin/kandev-plugin-releases-linux-amd64.tar.gz
+            plugin/kandev-plugin-releases-linux-amd64.tar.gz.sha256
+          retention-days: 7
+
       - name: Publish release
         if: github.event_name != 'pull_request'
         working-directory: plugin

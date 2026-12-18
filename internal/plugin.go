@@ -241,7 +241,7 @@ func (p *ReleasesPlugin) HandleAction(ctx context.Context, req *pluginsdk.Plugin
 		}
 		wfs, _, _ := host.Workflows().List(ctx, workspaceID, pluginsdk.Page{Limit: 100})
 		repos, _, _ := host.Repositories().List(ctx, workspaceID, pluginsdk.Page{Limit: 200})
-		profiles, _, _ := host.AgentProfiles().List(ctx, workspaceID, pluginsdk.Page{Limit: 100})
+		profiles, _, _ := host.AgentProfiles().List(ctx, pluginsdk.Page{Limit: 100})
 		return jsonOK(map[string]any{
 			"workflows":      wfs,
 			"repositories":   repos,
@@ -348,32 +348,35 @@ func findComponent(m *ReleaseMatrix, target string) *ComponentRelease {
 func jsonOK(v any) *pluginsdk.PluginActionResponse {
 	b, _ := json.Marshal(v)
 	return &pluginsdk.PluginActionResponse{
-		StatusCode:  200,
-		ContentType: "application/json",
-		Body:        b,
+		Status:  200,
+		Headers: map[string]string{"Content-Type": "application/json"},
+		Body:    b,
 	}
 }
 
 func jsonError(code int, msg string) *pluginsdk.PluginActionResponse {
 	b, _ := json.Marshal(map[string]string{"error": msg})
 	return &pluginsdk.PluginActionResponse{
-		StatusCode:  code,
-		ContentType: "application/json",
-		Body:        b,
+		Status:  code,
+		Headers: map[string]string{"Content-Type": "application/json"},
+		Body:    b,
 	}
 }
 
 func toolJSON(v any) *pluginsdk.AgentToolResult {
 	b, _ := json.MarshalIndent(v, "", "  ")
+	var structured map[string]any
+	_ = json.Unmarshal(b, &structured)
 	return &pluginsdk.AgentToolResult{
-		Content: string(b),
+		Text:              string(b),
+		StructuredContent: structured,
 	}
 }
 
 func toolError(msg string) *pluginsdk.AgentToolResult {
 	return &pluginsdk.AgentToolResult{
 		IsError: true,
-		Content: msg,
+		Text:    msg,
 	}
 }
 

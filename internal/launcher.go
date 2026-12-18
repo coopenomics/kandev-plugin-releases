@@ -93,9 +93,9 @@ func matchWorkspaceRepo(repos []pluginsdk.Repository, target *ComponentRelease) 
 	wantSlug := strings.ToLower(strings.TrimSpace(target.Slug))
 	for _, r := range repos {
 		name := strings.ToLower(strings.TrimSpace(r.Name))
+		provName := strings.ToLower(strings.TrimSpace(r.ProviderName))
 		url := strings.ToLower(strings.TrimSpace(r.RemoteURL))
-		path := strings.ToLower(strings.TrimSpace(r.Path))
-		if wantName != "" && (name == wantName || strings.HasSuffix(url, "/"+wantName+".git") || strings.HasSuffix(url, "/"+wantName) || strings.HasSuffix(path, "/"+wantName)) {
+		if wantName != "" && (name == wantName || provName == wantName || strings.HasSuffix(name, "/"+wantName) || strings.HasSuffix(url, "/"+wantName+".git") || strings.HasSuffix(url, "/"+wantName)) {
 			return r.ID
 		}
 	}
