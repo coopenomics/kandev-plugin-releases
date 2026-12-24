@@ -379,9 +379,14 @@ func evaluateCore(core *ComponentRelease, npm NpmDistTags, appsWaitingCore int, 
 	core.Blockers = nil
 
 	// Dev contour for core.
-	if core.Dev.GitSHA != "" && core.Testnet.GitSHA != "" && core.Dev.GitSHA != core.Testnet.GitSHA {
-		core.Dev.Color = ColorYellow
-		core.Dev.Reason = "Есть новые коммиты в dev (не в testnet)"
+	if core.Dev.GitSHA != "" && core.Testnet.GitSHA != "" {
+		if core.Dev.GitSHA != core.Testnet.GitSHA {
+			core.Dev.Color = ColorYellow
+			core.Dev.Reason = "Есть новые коммиты в dev (не в testnet)"
+		} else {
+			core.Dev.Color = ColorGreen
+			core.Dev.Reason = "Синхронизировано с testnet"
+		}
 	} else if npm.Dev != "" && npm.Latest != "" && !strings.HasPrefix(npm.Dev, npm.Latest) {
 		core.Dev.Color = ColorYellow
 		core.Dev.Reason = fmt.Sprintf("В npm есть dev-пакеты %s (latest: %s)", npm.Dev, npm.Latest)
@@ -478,7 +483,7 @@ func evaluateCore(core *ComponentRelease, npm NpmDistTags, appsWaitingCore int, 
 	}
 
 	core.OverallColor = worstColor(core.Dev.Color, core.Testnet.Color, core.Prod.Color)
-	core.NeedsAction = core.OverallColor == ColorRed || core.OverallColor == ColorYellow || len(core.Blockers) > 0
+	core.NeedsAction = core.OverallColor == ColorRed || core.OverallColor == ColorYellow || hasActiveBlocker(core.Blockers)
 	core.SummaryBrief = buildSummaryBrief(core)
 }
 

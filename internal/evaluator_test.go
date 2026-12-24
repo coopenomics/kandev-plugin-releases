@@ -166,3 +166,40 @@ func TestEvaluateMatrix_LocalDevAndAuditAll(t *testing.T) {
 		t.Fatalf("unexpected rune truncation: len=%d val=%q", len([]rune(trimmed)), trimmed)
 	}
 }
+
+func TestEvaluateCore_SyncedBranchesStayGreenDespiteNpmDevTag(t *testing.T) {
+	now := time.Date(2026, 12, 24, 7, 0, 0, 0, time.UTC)
+	m := &ReleaseMatrix{
+		GeneratedAt: now,
+		Npm:         NpmDistTags{Latest: "3.2.23", Dev: "3.2.30-dev.128"},
+		Core: ComponentRelease{
+			ID: "mono", Kind: "core", Slug: "mono", RepoName: "mono", Title: "Ядро mono",
+			Dev:     ContourState{Contour: "dev", Branch: "dev", GitVersion: "3.2.29", GitSHA: "939ff0a8", GitCommitMessage: "chore(release): publish"},
+			Testnet: ContourState{Contour: "testnet", Branch: "testnet", GitVersion: "3.2.29", GitSHA: "939ff0a8", LiveVersion: "3.2.29"},
+			Prod:    ContourState{Contour: "prod", Branch: "main", GitVersion: "3.2.29", GitSHA: "939ff0a8", LiveVersion: "3.2.29"},
+		},
+		Apps: []ComponentRelease{
+			{
+				ID: "@voskhod/dadata", Kind: "app", Slug: "dadata", RepoName: "app-dadata", Title: "DaData",
+				Dev:     ContourState{Contour: "dev", Branch: "dev", GitVersion: "0.2.10", GitSHA: "e3859f02", GitCommitMessage: "chore(deps): пакеты mono 3.2.30-dev.128"},
+				Testnet: ContourState{Contour: "testnet", Branch: "testnet", GitVersion: "0.2.10", GitSHA: "f3d5ef83", CatalogVersion: "0.2.10"},
+				Prod:    ContourState{Contour: "prod", Branch: "main", GitVersion: "0.2.10", GitSHA: "f3d5ef83", CatalogVersion: "0.2.10"},
+				DevSDKDeps: []DevSDKDependency{
+					{Branch: "dev", File: "backend/package.json", Package: "@coopenomics/extension-sdk", Version: "3.2.30-dev.128"},
+				},
+			},
+		},
+	}
+
+	EvaluateMatrix(context.Background(), nil, m, now)
+
+	if m.Core.Dev.Color != ColorGreen || m.Core.OverallColor != ColorGreen {
+		t.Fatalf("core with synced git SHAs must be green despite npm dev tag, got dev=%s overall=%s reason=%s", m.Core.Dev.Color, m.Core.OverallColor, m.Core.Dev.Reason)
+	}
+	if m.Core.NeedsAction {
+		t.Fatalf("core with synced branches and only info blocker must not set NeedsAction")
+	}
+	if m.Summary.YellowCount != 0 {
+		t.Fatalf("expected 0 yellow components, got %d", m.Summary.YellowCount)
+	}
+}
