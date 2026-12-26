@@ -288,7 +288,9 @@ func evaluateApp(app *ComponentRelease, npm NpmDistTags, firstSeen map[string]ti
 		})
 	}
 
-	app.OverallColor = worstColor(app.Dev.Color, app.Testnet.Color, app.Prod.Color)
+	legalColor := evaluateLegalVersion(app)
+
+	app.OverallColor = worstColor(app.Dev.Color, app.Testnet.Color, app.Prod.Color, legalColor)
 	app.NeedsAction = app.OverallColor == ColorRed || app.OverallColor == ColorYellow || hasActiveBlocker(app.Blockers)
 	app.SummaryBrief = buildSummaryBrief(app)
 }
@@ -482,9 +484,68 @@ func evaluateCore(core *ComponentRelease, npm NpmDistTags, appsWaitingCore int, 
 		})
 	}
 
-	core.OverallColor = worstColor(core.Dev.Color, core.Testnet.Color, core.Prod.Color)
+	legalColor := evaluateLegalVersion(core)
+
+	core.OverallColor = worstColor(core.Dev.Color, core.Testnet.Color, core.Prod.Color, legalColor)
 	core.NeedsAction = core.OverallColor == ColorRed || core.OverallColor == ColorYellow || hasActiveBlocker(core.Blockers)
 	core.SummaryBrief = buildSummaryBrief(core)
+}
+
+func evaluateLegalVersion(comp *ComponentRelease) CellColor {
+	lv := comp.LegalVersion
+	if lv == nil || lv.OK {
+		return ColorGray
+	}
+	switch lv.Code {
+	case "", "OK", "VERSIONING_DISABLED", "COMPONENT_NOT_FOUND":
+		return ColorGray
+	case "VERSION_MISMATCH":
+		details := lv.Message
+		if details == "" {
+			details = fmt.Sprintf("Компонент #%d имеет юридическую версию v%s, а релиз указывает на %s.", lv.ComponentID, dash(lv.LegalVersion), dash(lv.ReleaseVersion))
+		}
+		comp.Blockers = append(comp.Blockers, Blocker{
+			Kind:     "legal_version_mismatch",
+			Severity: "warning",
+			Contour:  "dev",
+			Label:    fmt.Sprintf("Юр. версия v%s ≠ %s", dash(lv.LegalVersion), dash(lv.ReleaseVersion)),
+			Details:  details,
+		})
+		return ColorYellow
+	case "COMPONENT_CLOSED":
+		details := lv.Message
+		if details == "" {
+			details = fmt.Sprintf("Компонент #%d закрыт (%s) — создайте новую версию в Благоросте перед выпуском.", lv.ComponentID, dash(lv.ComponentStatus))
+		}
+		comp.Blockers = append(comp.Blockers, Blocker{
+			Kind:     "legal_component_closed",
+			Severity: "critical",
+			Contour:  "dev",
+			Label:    fmt.Sprintf("Компонент #%d закрыт (%s)", lv.ComponentID, dash(lv.ComponentStatus)),
+			Details:  details,
+		})
+		return ColorRed
+	case "LEGAL_VERSION_UNSET":
+		comp.Blockers = append(comp.Blockers, Blocker{
+			Kind:     "legal_version_unset",
+			Severity: "warning",
+			Contour:  "dev",
+			Label:    fmt.Sprintf("Не задана юр. версия (#%d)", lv.ComponentID),
+			Details:  lv.Message,
+		})
+		return ColorYellow
+	case "AMBIGUOUS_ACTIVE_COMPONENTS":
+		comp.Blockers = append(comp.Blockers, Blocker{
+			Kind:     "legal_version_ambiguous",
+			Severity: "warning",
+			Contour:  "dev",
+			Label:    "Несколько активных версий в Благоросте",
+			Details:  lv.Message,
+		})
+		return ColorYellow
+	default:
+		return ColorGray
+	}
 }
 
 func worstColor(colors ...CellColor) CellColor {
@@ -517,6 +578,9 @@ func buildSummaryBrief(c *ComponentRelease) string {
 	parts = append(parts, fmt.Sprintf("dev: git=%s cat=%s [%s]", dash(c.Dev.GitVersion), dash(c.Dev.CatalogVersion), c.Dev.Color))
 	parts = append(parts, fmt.Sprintf("testnet: git=%s cat=%s live=%s [%s]", dash(c.Testnet.GitVersion), dash(c.Testnet.CatalogVersion), dash(c.Testnet.LiveVersion), c.Testnet.Color))
 	parts = append(parts, fmt.Sprintf("prod: git=%s cat=%s live=%s [%s]", dash(c.Prod.GitVersion), dash(c.Prod.CatalogVersion), dash(c.Prod.LiveVersion), c.Prod.Color))
+	if c.LegalVersion != nil && c.LegalVersion.Code != "" && c.LegalVersion.Code != "VERSIONING_DISABLED" && c.LegalVersion.Code != "COMPONENT_NOT_FOUND" {
+		parts = append(parts, fmt.Sprintf("blago: %s (v%s)", c.LegalVersion.Code, dash(c.LegalVersion.LegalVersion)))
+	}
 	if len(c.Blockers) > 0 {
 		labels := make([]string, 0, len(c.Blockers))
 		for _, b := range c.Blockers {

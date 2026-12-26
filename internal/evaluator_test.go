@@ -203,3 +203,61 @@ func TestEvaluateCore_SyncedBranchesStayGreenDespiteNpmDevTag(t *testing.T) {
 		t.Fatalf("expected 0 yellow components, got %d", m.Summary.YellowCount)
 	}
 }
+
+func TestEvaluateMatrix_LegalVersionGate(t *testing.T) {
+	now := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+	m := &ReleaseMatrix{
+		GeneratedAt: now,
+		Core: ComponentRelease{
+			ID: "mono", Kind: "core", Slug: "mono", RepoName: "mono", Title: "Ядро mono",
+			Dev:          ContourState{Contour: "dev", Branch: "dev", GitVersion: "3.2.30", GitSHA: "aaaa"},
+			Testnet:      ContourState{Contour: "testnet", Branch: "testnet", GitVersion: "3.2.30", GitSHA: "aaaa", LiveVersion: "3.2.30"},
+			Prod:         ContourState{Contour: "prod", Branch: "main", GitVersion: "3.2.30", GitSHA: "aaaa", LiveVersion: "3.2.30"},
+			LegalVersion: &LegalVersionCheck{OK: true, Code: "OK", LegalVersion: "3.2", ReleaseVersion: "3.2.30", ComponentID: 12},
+		},
+		Apps: []ComponentRelease{
+			{
+				ID: "@voskhod/capital", Kind: "app", Slug: "capital", RepoName: "app-capital", Title: "Благорост",
+				Dev:          ContourState{Contour: "dev", Branch: "dev", GitVersion: "0.1.35", GitSHA: "1111"},
+				Testnet:      ContourState{Contour: "testnet", Branch: "testnet", GitVersion: "0.1.35", GitSHA: "1111", CatalogVersion: "0.1.35"},
+				Prod:         ContourState{Contour: "prod", Branch: "main", GitVersion: "0.1.35", GitSHA: "1111", CatalogVersion: "0.1.35"},
+				LegalVersion: &LegalVersionCheck{OK: false, Code: "VERSION_MISMATCH", LegalVersion: "1.0", ReleaseVersion: "0.1.35", ComponentID: 84, Message: "Расхождение"},
+			},
+			{
+				ID: "@voskhod/chatcoop", Kind: "app", Slug: "chatcoop", RepoName: "app-chatcoop", Title: "Стол связи",
+				Dev:          ContourState{Contour: "dev", Branch: "dev", GitVersion: "1.0.2", GitSHA: "2222"},
+				Testnet:      ContourState{Contour: "testnet", Branch: "testnet", GitVersion: "1.0.2", GitSHA: "2222", CatalogVersion: "1.0.2"},
+				Prod:         ContourState{Contour: "prod", Branch: "main", GitVersion: "1.0.2", GitSHA: "2222", CatalogVersion: "1.0.2"},
+				LegalVersion: &LegalVersionCheck{OK: false, Code: "COMPONENT_CLOSED", LegalVersion: "1.0", ReleaseVersion: "1.0.2", ComponentID: 79, ComponentStatus: "RESULT", Message: "Закрыт"},
+			},
+			{
+				ID: "@voskhod/greetings", Kind: "app", Slug: "greetings", RepoName: "app-greetings", Title: "Приветствие",
+				Dev:          ContourState{Contour: "dev", Branch: "dev", GitVersion: "0.1.18", GitSHA: "3333"},
+				Testnet:      ContourState{Contour: "testnet", Branch: "testnet", GitVersion: "0.1.18", GitSHA: "3333", CatalogVersion: "0.1.18"},
+				Prod:         ContourState{Contour: "prod", Branch: "main", GitVersion: "0.1.18", GitSHA: "3333", CatalogVersion: "0.1.18"},
+				LegalVersion: &LegalVersionCheck{OK: false, Code: "VERSIONING_DISABLED", Message: "Выключено"},
+			},
+		},
+	}
+
+	EvaluateMatrix(context.Background(), nil, m, now)
+
+	if m.Core.OverallColor != ColorGreen || len(m.Core.Blockers) != 0 {
+		t.Fatalf("core with OK legal version should stay green without blockers, got color=%s blockers=%d", m.Core.OverallColor, len(m.Core.Blockers))
+	}
+	if m.Apps[0].OverallColor != ColorYellow || !m.Apps[0].NeedsAction {
+		t.Fatalf("app with VERSION_MISMATCH should be yellow + NeedsAction, got color=%s needs=%v", m.Apps[0].OverallColor, m.Apps[0].NeedsAction)
+	}
+	if len(m.Apps[0].Blockers) != 1 || m.Apps[0].Blockers[0].Kind != "legal_version_mismatch" {
+		t.Fatalf("expected legal_version_mismatch blocker, got %+v", m.Apps[0].Blockers)
+	}
+	if m.Apps[1].OverallColor != ColorRed || !m.Apps[1].NeedsAction {
+		t.Fatalf("app with COMPONENT_CLOSED should be red + NeedsAction, got color=%s needs=%v", m.Apps[1].OverallColor, m.Apps[1].NeedsAction)
+	}
+	if len(m.Apps[1].Blockers) != 1 || m.Apps[1].Blockers[0].Kind != "legal_component_closed" {
+		t.Fatalf("expected legal_component_closed blocker, got %+v", m.Apps[1].Blockers)
+	}
+	if m.Apps[2].OverallColor != ColorGreen || len(m.Apps[2].Blockers) != 0 {
+		t.Fatalf("app with VERSIONING_DISABLED must stay green without blockers, got color=%s blockers=%d", m.Apps[2].OverallColor, len(m.Apps[2].Blockers))
+	}
+}

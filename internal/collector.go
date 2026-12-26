@@ -1,6 +1,7 @@
 package internal
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -596,6 +597,9 @@ func (c *Collector) inspectCoreRepo(
 	fillCoreBranch(&core.Dev)
 	fillCoreBranch(&core.Testnet)
 	fillCoreBranch(&core.Prod)
+	if checkVer := pickLegalCheckVersion(core.Dev.GitVersion, core.Testnet.GitVersion, core.Prod.GitVersion); checkVer != "" {
+		core.LegalVersion = c.fetchLegalVersionCheck(ctx, cfg.CoreProdURL, core.RepoURL, checkVer)
+	}
 	return core
 }
 
@@ -689,6 +693,9 @@ func (c *Collector) inspectAppRepo(
 
 	// Overlay catalog showcase truth for all 3 contours.
 	applyCatalogOverlay(&app, catByContour)
+	if checkVer := pickLegalCheckVersion(app.Dev.GitVersion, app.Testnet.GitVersion, app.Prod.GitVersion); checkVer != "" {
+		app.LegalVersion = c.fetchLegalVersionCheck(ctx, cfg.CoreProdURL, app.RepoURL, checkVer)
+	}
 	return app
 }
 
@@ -770,6 +777,94 @@ func shortSHA(sha string) string {
 		return sha[:8]
 	}
 	return sha
+}
+
+func pickLegalCheckVersion(versions ...string) string {
+	for _, v := range versions {
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
+}
+
+func (c *Collector) fetchLegalVersionCheck(ctx context.Context, coreProdURL, repoURL, releaseVersion string) *LegalVersionCheck {
+	base := strings.TrimRight(strings.TrimSpace(coreProdURL), "/")
+	repo := strings.TrimSpace(repoURL)
+	baseVer := baseSemver(releaseVersion)
+	if base == "" || repo == "" || baseVer == "" {
+		return nil
+	}
+
+	u, err := url.Parse(base + "/backend/v1/graphql")
+	if err != nil {
+		return nil
+	}
+	if asciiHost, err := idna.Lookup.ToASCII(u.Hostname()); err == nil && asciiHost != "" {
+		if port := u.Port(); port != "" {
+			u.Host = asciiHost + ":" + port
+		} else {
+			u.Host = asciiHost
+		}
+	}
+
+	const query = `query VerifyRelease($data: CapitalVerifyRepositoryReleaseVersionInput!) {
+		capitalVerifyRepositoryReleaseVersion(data: $data) {
+			ok
+			code
+			message
+			legal_version
+			release_version
+			component_id
+			component_title
+			component_status
+		}
+	}`
+
+	reqBody, err := json.Marshal(map[string]any{
+		"query": query,
+		"variables": map[string]any{
+			"data": map[string]any{
+				"repository_url":   repo,
+				"release_version":  baseVer,
+				"allow_prerelease": true,
+			},
+		},
+	})
+	if err != nil {
+		return nil
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), bytes.NewReader(reqBody))
+	if err != nil {
+		return nil
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil
+	}
+
+	var payload struct {
+		Data struct {
+			Verify *LegalVersionCheck `json:"capitalVerifyRepositoryReleaseVersion"`
+		} `json:"data"`
+		Errors []struct {
+			Message string `json:"message"`
+		} `json:"errors"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 256<<10)).Decode(&payload); err != nil {
+		return nil
+	}
+	if len(payload.Errors) > 0 || payload.Data.Verify == nil {
+		return nil
+	}
+	return payload.Data.Verify
 }
 
 func firstLine(s string) string {

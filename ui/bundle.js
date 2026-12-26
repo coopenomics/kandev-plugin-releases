@@ -736,6 +736,26 @@
                   isCore ? h("span", { className: "kpr-pill kpr-pill-blue", style: { padding: "0.05rem 0.4rem", fontSize: "0.65rem" } }, "ЯДРО") : null
                 ),
                 h("div", { className: "kpr-comp-id" }, comp.id),
+                comp.legal_version &&
+                comp.legal_version.code &&
+                comp.legal_version.code !== "VERSIONING_DISABLED" &&
+                comp.legal_version.code !== "COMPONENT_NOT_FOUND"
+                  ? h(
+                      "div",
+                      {
+                        className: "kpr-meta",
+                        style: {
+                          color: comp.legal_version.ok
+                            ? "#10b981"
+                            : comp.legal_version.code === "COMPONENT_CLOSED"
+                              ? "#ef4444"
+                              : "#d97706",
+                        },
+                        title: comp.legal_version.message || "",
+                      },
+                      `Юр. версия: ${comp.legal_version.legal_version ? "v" + comp.legal_version.legal_version : "не задана"}${comp.legal_version.component_id ? " (#" + comp.legal_version.component_id + ")" : ""}`
+                    )
+                  : null,
                 comp.hotfix_branch
                   ? h("div", { className: "kpr-meta", style: { color: "#d97706" } }, `hotfix: ${comp.hotfix_branch}`)
                   : null
@@ -864,6 +884,16 @@
                               "div",
                               { className: "kpr-meta" },
                               `Blackbox: ${comp.blackbox_gate.status} (${comp.blackbox_gate.head_sha})`
+                            )
+                          : null,
+                        comp.legal_version &&
+                        comp.legal_version.code &&
+                        comp.legal_version.code !== "VERSIONING_DISABLED" &&
+                        comp.legal_version.code !== "COMPONENT_NOT_FOUND"
+                          ? h(
+                              "div",
+                              { className: "kpr-meta" },
+                              `Благорост: ${comp.legal_version.component_id ? "#" + comp.legal_version.component_id + " " : ""}${comp.legal_version.legal_version ? "v" + comp.legal_version.legal_version : "версия не задана"} · ${comp.legal_version.code}${comp.legal_version.message ? " — " + comp.legal_version.message : ""}`
                             )
                           : null,
                         h("div", { className: "kpr-meta" }, `MCP: releases_get_item("${comp.slug}")`)

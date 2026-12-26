@@ -108,14 +108,27 @@ type ContourState struct {
 	DriftMinutes      int        `json:"drift_minutes,omitempty"`
 }
 
-// Blocker describes an explicit blocking condition (waiting for core, moderation, CI, etc.).
+// Blocker describes an explicit blocking condition (waiting for core, moderation, CI, legal version, etc.).
 type Blocker struct {
-	Kind     string `json:"kind"`     // dev_sdk_waiting_core | dev_sdk_blocked_main | ci_failed | catalog_drift | moderation_pending | blackbox_pending | core_deploy_drift | core_waiting_apps
+	Kind     string `json:"kind"`     // dev_sdk_waiting_core | dev_sdk_blocked_main | ci_failed | catalog_drift | moderation_pending | blackbox_pending | core_deploy_drift | core_waiting_apps | legal_version_mismatch | legal_component_closed | legal_version_unset | legal_version_ambiguous
 	Severity string `json:"severity"` // critical | warning | info
 	Contour  string `json:"contour,omitempty"`
 	Label    string `json:"label"`
 	Details  string `json:"details"`
 	URL      string `json:"url,omitempty"`
+}
+
+// LegalVersionCheck captures the result of Blagorost's public read-only
+// capitalVerifyRepositoryReleaseVersion query for a component.
+type LegalVersionCheck struct {
+	OK              bool   `json:"ok"`
+	Code            string `json:"code"` // OK | VERSION_MISMATCH | COMPONENT_CLOSED | LEGAL_VERSION_UNSET | COMPONENT_NOT_FOUND | AMBIGUOUS_ACTIVE_COMPONENTS | VERSIONING_DISABLED
+	LegalVersion    string `json:"legal_version,omitempty"`
+	ReleaseVersion  string `json:"release_version,omitempty"`
+	ComponentID     int    `json:"component_id,omitempty"`
+	ComponentTitle  string `json:"component_title,omitempty"`
+	ComponentStatus string `json:"component_status,omitempty"`
+	Message         string `json:"message,omitempty"`
 }
 
 // DevSDKDependency represents a mono -dev dependency found in an app's package.json.
@@ -143,6 +156,7 @@ type ComponentRelease struct {
 	HotfixBranch  string             `json:"hotfix_branch,omitempty"`
 	DevSDKDeps    []DevSDKDependency `json:"dev_sdk_deps,omitempty"`
 	BlackboxGate  *CIRunInfo         `json:"blackbox_gate,omitempty"`
+	LegalVersion  *LegalVersionCheck `json:"legal_version,omitempty"`
 	Blockers      []Blocker          `json:"blockers,omitempty"`
 	OverallColor  CellColor          `json:"overall_color"`
 	NeedsAction   bool               `json:"needs_action"`
