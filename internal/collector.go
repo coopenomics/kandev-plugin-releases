@@ -808,7 +808,7 @@ func (c *Collector) fetchLegalVersionCheck(ctx context.Context, coreProdURL, rep
 		}
 	}
 
-	const query = `query VerifyRelease($data: VerifyCapitalRepositoryReleaseVersionInput!) {
+	const query = `query VerifyRelease($data: CapitalVerifyRepositoryReleaseVersionInput!) {
 		capitalVerifyRepositoryReleaseVersion(data: $data) {
 			ok
 			code
