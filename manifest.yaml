@@ -1,6 +1,6 @@
 id: "kandev-plugin-releases"
 api_version: 2
-version: "0.1.0"
+version: "1.1.0"
 display_name: "Релизы"
 description: "Контроль релизов ядра mono и приложений каталога по контурам dev / testnet / prod, диагностика блокеров, MCP-контекст, метрики Prometheus и запуск агентов."
 author: "coopenomics"
