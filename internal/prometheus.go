@@ -90,7 +90,7 @@ func RenderPrometheusMetrics(m *ReleaseMatrix) string {
 				}
 				fmt.Fprintf(&b, "blago_release_moderation_pending_seconds{component=\"%s\",contour=\"%s\"} %d\n",
 					promEscape(comp.ID), promEscape(cs.Contour), modSec)
-			} else if cs.Contour == "testnet" || cs.Contour == "prod" {
+			} else if comp.Kind == "core" && (cs.Contour == "testnet" || cs.Contour == "prod") {
 				driftSec := 0
 				if cs.DriftDetected {
 					driftSec = cs.DriftMinutes * 60

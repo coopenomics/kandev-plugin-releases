@@ -261,3 +261,74 @@ func TestEvaluateMatrix_LegalVersionGate(t *testing.T) {
 		t.Fatalf("app with VERSIONING_DISABLED must stay green without blockers, got color=%s blockers=%d", m.Apps[2].OverallColor, len(m.Apps[2].Blockers))
 	}
 }
+
+func TestEvaluateServiceAndRepoRefParsing(t *testing.T) {
+	ref1, ok := parseServiceRepoRef("C9S/parser2", "https://git.coopenomics.world", "C9S")
+	if !ok || ref1.Provider != "gitea" || ref1.Owner != "C9S" || ref1.Name != "parser2" {
+		t.Fatalf("unexpected gitea shorthand parse: %+v ok=%v", ref1, ok)
+	}
+	ref2, ok := parseServiceRepoRef("https://github.com/coopenomics/kandev-plugin-blago.git", "https://git.coopenomics.world", "C9S")
+	if !ok || ref2.Provider != "github" || ref2.Owner != "coopenomics" || ref2.Name != "kandev-plugin-blago" {
+		t.Fatalf("unexpected github url parse: %+v ok=%v", ref2, ok)
+	}
+	ref3, ok := parseServiceRepoRef("ssh://git@git.coopenomics.world:222/C9S/provider.git", "https://git.coopenomics.world", "C9S")
+	if !ok || ref3.Provider != "gitea" || ref3.HTMLURL != "https://git.coopenomics.world/C9S/provider" {
+		t.Fatalf("unexpected ssh url parse: %+v ok=%v", ref3, ok)
+	}
+
+	if got := pickBestLegalCheckVersion("1.8.4", "", "1.9.1"); got != "1.9.1" {
+		t.Fatalf("expected 1.9.1 as highest semver, got %q", got)
+	}
+	if got := stripTrailingVersion("Облачный провайдер v1.1"); got != "Облачный провайдер" {
+		t.Fatalf("unexpected stripped title: %q", got)
+	}
+
+	now := time.Date(2026, 12, 28, 9, 0, 0, 0, time.UTC)
+	m := &ReleaseMatrix{
+		GeneratedAt: now,
+		Core: ComponentRelease{
+			ID: "mono", Kind: "core", Slug: "mono", RepoName: "mono", Title: "Ядро mono",
+			Dev:     ContourState{Contour: "dev", Branch: "dev", GitVersion: "3.2.39", GitSHA: "aaaa"},
+			Testnet: ContourState{Contour: "testnet", Branch: "testnet", GitVersion: "3.2.39", GitSHA: "aaaa", LiveVersion: "3.2.39"},
+			Prod:    ContourState{Contour: "prod", Branch: "main", GitVersion: "3.2.39", GitSHA: "aaaa", LiveVersion: "3.2.39"},
+		},
+		Apps: []ComponentRelease{
+			{
+				ID: "C9S/parser2", Kind: "service", Slug: "parser2", RepoName: "parser2", Title: "Индексер (parser2)",
+				Dev:          ContourState{Contour: "dev", Branch: "dev", GitVersion: "1.8.4", GitSHA: "dev1"},
+				Testnet:      ContourState{Contour: "testnet", Branch: "testnet"},
+				Prod:         ContourState{Contour: "prod", Branch: "main", GitVersion: "1.9.1", GitSHA: "main1", LatestCI: &CIRunInfo{Workflow: "release.yml", Status: "failure", RunNumber: 54}},
+				LegalVersion: &LegalVersionCheck{OK: true, Code: "OK", LegalVersion: "1.9", ReleaseVersion: "1.9.1", ComponentID: 41},
+			},
+			{
+				ID: "coopenomics/kandev-plugin-blago", Kind: "service", Slug: "kandev-plugin-blago", RepoName: "kandev-plugin-blago", Title: "Плагин Благорост",
+				Dev:          ContourState{Contour: "dev", Branch: "dev"},
+				Testnet:      ContourState{Contour: "testnet", Branch: "testnet"},
+				Prod:         ContourState{Contour: "prod", Branch: "main", GitVersion: "1.1.0", GitSHA: "p1", LatestCI: &CIRunInfo{Workflow: "Build", Status: "success", RunNumber: 79}},
+				LegalVersion: &LegalVersionCheck{OK: true, Code: "OK", LegalVersion: "1.1", ReleaseVersion: "1.1.0", ComponentID: 84},
+			},
+		},
+	}
+
+	EvaluateMatrix(context.Background(), nil, m, now)
+
+	if m.Apps[0].Prod.Color != ColorRed || m.Apps[0].Dev.Color != ColorYellow || m.Apps[0].Testnet.Color != ColorGray {
+		t.Fatalf("unexpected parser2 colors: dev=%s test=%s prod=%s", m.Apps[0].Dev.Color, m.Apps[0].Testnet.Color, m.Apps[0].Prod.Color)
+	}
+	if m.Apps[1].OverallColor != ColorGreen || m.Apps[1].NeedsAction {
+		t.Fatalf("kandev-plugin-blago with green main CI and OK legal version should be green, got %s needs=%v", m.Apps[1].OverallColor, m.Apps[1].NeedsAction)
+	}
+
+	prom := RenderPrometheusMetrics(m)
+	if !strings.Contains(prom, `blago_release_ci_failed{component="C9S/parser2",kind="service",contour="prod"} 1`) {
+		t.Fatalf("expected service ci_failed metric in:\n%s", prom)
+	}
+	if strings.Contains(prom, `blago_release_core_deploy_drift_seconds{contour="prod",git_version="1.9.1"`) {
+		t.Fatalf("service must not emit core_deploy_drift_seconds metric")
+	}
+
+	prompt := buildAuditAllPrompt(m, LaunchAgentRequest{TargetID: "all", Preset: "audit_all"})
+	if !strings.Contains(prompt, "### Сервисы и плагины") || !strings.Contains(prompt, "C9S/parser2") {
+		t.Fatalf("audit prompt missing services section")
+	}
+}

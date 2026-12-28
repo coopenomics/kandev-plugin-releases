@@ -30,12 +30,16 @@ func NewCollector() *Collector {
 }
 
 // Collect runs one full poll cycle and returns the raw (pre-evaluated) ReleaseMatrix.
-func (c *Collector) Collect(ctx context.Context, cfg PluginConfig) *ReleaseMatrix {
+func (c *Collector) Collect(ctx context.Context, cfg PluginConfig, workspaceRepoURLs ...[]string) *ReleaseMatrix {
 	started := time.Now()
 	m := &ReleaseMatrix{
 		GeneratedAt: started.UTC(),
 		Catalogs:    make([]CatalogProbeStatus, 0, 3),
 		Apps:        make([]ComponentRelease, 0),
+	}
+	var wsURLs []string
+	for _, list := range workspaceRepoURLs {
+		wsURLs = append(wsURLs, list...)
 	}
 
 	var wg sync.WaitGroup
@@ -114,6 +118,14 @@ func (c *Collector) Collect(ctx context.Context, cfg PluginConfig) *ReleaseMatri
 		ghBlackbox, ghReleaseByBranch = c.fetchGitHubMonoRuns(ctx, cfg)
 	}()
 
+	// 6. Optional Blagorost auto-discovery of versioned repositories (returns nil if endpoint not deployed yet)
+	var blagoTrackedURLs []string
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		blagoTrackedURLs = c.fetchBlagorostTrackedRepos(ctx, cfg.CoreProdURL)
+	}()
+
 	wg.Wait()
 
 	// Collect catalog maps by contour
@@ -148,7 +160,11 @@ func (c *Collector) Collect(ctx context.Context, cfg PluginConfig) *ReleaseMatri
 	}
 	sort.Slice(appRepos, func(i, j int) bool { return appRepos[i].Name < appRepos[j].Name })
 
-	// Parallel inspect mono + all app-* repos with bounded concurrency.
+	// Discover autonomous service / plugin repositories (parser2, provider, apps-catalog, kandev plugins, etc.):
+	// 1) Blagorost tracked repos (when supported), 2) explicit extra_repos config, 3) Kandev workspace repos linked in Blagorost.
+	serviceRepos := c.discoverServiceRepos(ctx, cfg, blagoTrackedURLs, wsURLs)
+
+	// Parallel inspect mono + all app-* repos + discovered service repos with bounded concurrency.
 	sem := make(chan struct{}, 6)
 	var inspectWg sync.WaitGroup
 
@@ -176,6 +192,18 @@ func (c *Collector) Collect(ctx context.Context, cfg PluginConfig) *ReleaseMatri
 		}(i, r)
 	}
 
+	// Inspect each discovered service/plugin repo
+	inspectedServices := make([]ComponentRelease, len(serviceRepos))
+	for i, ref := range serviceRepos {
+		inspectWg.Add(1)
+		go func(idx int, r serviceRepoRef) {
+			defer inspectWg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			inspectedServices[idx] = c.inspectServiceRepo(ctx, cfg, r)
+		}(i, ref)
+	}
+
 	inspectWg.Wait()
 
 	// Merge apps discovered only via catalogs (e.g. if Gitea token not set yet).
@@ -184,6 +212,12 @@ func (c *Collector) Collect(ctx context.Context, cfg PluginConfig) *ReleaseMatri
 		if app.ID != "" {
 			seenPkg[app.ID] = true
 			m.Apps = append(m.Apps, app)
+		}
+	}
+	for _, svc := range inspectedServices {
+		if svc.ID != "" && !seenPkg[svc.ID] {
+			seenPkg[svc.ID] = true
+			m.Apps = append(m.Apps, svc)
 		}
 	}
 	extraIDs := make(map[string]bool)
@@ -877,4 +911,635 @@ func firstLine(s string) string {
 		return string(runes[:120]) + "…"
 	}
 	return s
+}
+
+type serviceRepoRef struct {
+	Provider      string // "gitea" | "github"
+	Owner         string
+	Name          string
+	HTMLURL       string
+	NormalizedKey string
+}
+
+func parseServiceRepoRef(raw, defaultGiteaBase, defaultGiteaOrg string) (serviceRepoRef, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return serviceRepoRef{}, false
+	}
+	giteaBase := strings.TrimRight(strings.TrimSpace(defaultGiteaBase), "/")
+	giteaHost := ""
+	if u, err := url.Parse(giteaBase); err == nil {
+		giteaHost = strings.ToLower(u.Hostname())
+	}
+
+	// Normalize git@host:owner/repo.git -> ssh://git@host/owner/repo.git
+	if strings.HasPrefix(s, "git@") && strings.Contains(s, ":") && !strings.Contains(s, "://") {
+		idx := strings.IndexByte(s, ':')
+		s = "ssh://" + s[:idx] + "/" + strings.TrimPrefix(s[idx+1:], "/")
+	}
+
+	// Shorthand "github:owner/repo"
+	if strings.HasPrefix(strings.ToLower(s), "github:") {
+		rest := strings.Trim(strings.TrimSpace(s[len("github:"):]), "/")
+		rest = strings.TrimSuffix(rest, ".git")
+		parts := strings.Split(rest, "/")
+		if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+			return serviceRepoRef{}, false
+		}
+		return serviceRepoRef{
+			Provider:      "github",
+			Owner:         parts[0],
+			Name:          parts[1],
+			HTMLURL:       fmt.Sprintf("https://github.com/%s/%s", parts[0], parts[1]),
+			NormalizedKey: strings.ToLower("github.com/" + parts[0] + "/" + parts[1]),
+		}, true
+	}
+
+	// Full URL (http/https/ssh)
+	if strings.Contains(s, "://") {
+		u, err := url.Parse(s)
+		if err != nil {
+			return serviceRepoRef{}, false
+		}
+		host := strings.ToLower(u.Hostname())
+		cleanPath := strings.Trim(strings.TrimSuffix(strings.TrimSpace(u.Path), ".git"), "/")
+		parts := strings.Split(cleanPath, "/")
+		if len(parts) < 2 {
+			return serviceRepoRef{}, false
+		}
+		owner, name := parts[0], parts[1]
+		if owner == "" || name == "" {
+			return serviceRepoRef{}, false
+		}
+		if host == "github.com" {
+			return serviceRepoRef{
+				Provider:      "github",
+				Owner:         owner,
+				Name:          name,
+				HTMLURL:       fmt.Sprintf("https://github.com/%s/%s", owner, name),
+				NormalizedKey: strings.ToLower("github.com/" + owner + "/" + name),
+			}, true
+		}
+		if giteaHost != "" && host == giteaHost {
+			return serviceRepoRef{
+				Provider:      "gitea",
+				Owner:         owner,
+				Name:          name,
+				HTMLURL:       fmt.Sprintf("%s/%s/%s", giteaBase, owner, name),
+				NormalizedKey: strings.ToLower(giteaHost + "/" + owner + "/" + name),
+			}, true
+		}
+		return serviceRepoRef{}, false
+	}
+
+	// Shorthand "owner/repo" or "repo" (defaults to Gitea)
+	clean := strings.Trim(strings.TrimSuffix(s, ".git"), "/")
+	parts := strings.Split(clean, "/")
+	owner := strings.TrimSpace(defaultGiteaOrg)
+	name := ""
+	if len(parts) == 2 {
+		owner, name = parts[0], parts[1]
+	} else if len(parts) == 1 {
+		name = parts[0]
+	}
+	if owner == "" || name == "" || giteaBase == "" {
+		return serviceRepoRef{}, false
+	}
+	return serviceRepoRef{
+		Provider:      "gitea",
+		Owner:         owner,
+		Name:          name,
+		HTMLURL:       fmt.Sprintf("%s/%s/%s", giteaBase, owner, name),
+		NormalizedKey: strings.ToLower(giteaHost + "/" + owner + "/" + name),
+	}, true
+}
+
+func isCoreOrCatalogApp(ref serviceRepoRef) bool {
+	low := strings.ToLower(ref.Name)
+	return low == "mono" || strings.HasPrefix(low, "app-")
+}
+
+func (c *Collector) discoverServiceRepos(
+	ctx context.Context,
+	cfg PluginConfig,
+	blagoTrackedURLs []string,
+	workspaceRepoURLs []string,
+) []serviceRepoRef {
+	seen := make(map[string]serviceRepoRef)
+	addDirect := func(raw string) {
+		ref, ok := parseServiceRepoRef(raw, cfg.GiteaBaseURL, cfg.GiteaOrg)
+		if !ok || isCoreOrCatalogApp(ref) {
+			return
+		}
+		if _, exists := seen[ref.NormalizedKey]; !exists {
+			seen[ref.NormalizedKey] = ref
+		}
+	}
+
+	// 1. Repositories returned directly by Blagorost (auto-discovery).
+	for _, u := range blagoTrackedURLs {
+		addDirect(u)
+	}
+
+	// 2. Explicit extra_repos config (comma or newline separated).
+	for _, part := range strings.FieldsFunc(cfg.ExtraRepos, func(r rune) bool {
+		return r == ',' || r == '\n' || r == ';'
+	}) {
+		addDirect(part)
+	}
+
+	// 3. Kandev workspace repos: auto-include any repo linked to an active component in Blagorost.
+	var candidates []serviceRepoRef
+	candSeen := make(map[string]bool)
+	for _, u := range workspaceRepoURLs {
+		ref, ok := parseServiceRepoRef(u, cfg.GiteaBaseURL, cfg.GiteaOrg)
+		if !ok || isCoreOrCatalogApp(ref) {
+			continue
+		}
+		if _, exists := seen[ref.NormalizedKey]; exists || candSeen[ref.NormalizedKey] {
+			continue
+		}
+		candSeen[ref.NormalizedKey] = true
+		candidates = append(candidates, ref)
+	}
+	if len(candidates) > 0 && strings.TrimSpace(cfg.CoreProdURL) != "" {
+		var probeWg sync.WaitGroup
+		var probeMu sync.Mutex
+		sem := make(chan struct{}, 6)
+		for _, cand := range candidates {
+			probeWg.Add(1)
+			go func(ref serviceRepoRef) {
+				defer probeWg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				lv := c.fetchLegalVersionCheck(ctx, cfg.CoreProdURL, ref.HTMLURL, "0.0.0")
+				if lv != nil && lv.Code != "" &&
+					lv.Code != "COMPONENT_NOT_FOUND" &&
+					lv.Code != "VERSIONING_DISABLED" &&
+					lv.Code != "INVALID_REPOSITORY" {
+					probeMu.Lock()
+					seen[ref.NormalizedKey] = ref
+					probeMu.Unlock()
+				}
+			}(cand)
+		}
+		probeWg.Wait()
+	}
+
+	out := make([]serviceRepoRef, 0, len(seen))
+	for _, ref := range seen {
+		out = append(out, ref)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Name != out[j].Name {
+			return out[i].Name < out[j].Name
+		}
+		return out[i].NormalizedKey < out[j].NormalizedKey
+	})
+	return out
+}
+
+func (c *Collector) fetchBlagorostTrackedRepos(ctx context.Context, coreProdURL string) []string {
+	base := strings.TrimRight(strings.TrimSpace(coreProdURL), "/")
+	if base == "" {
+		return nil
+	}
+	u, err := url.Parse(base + "/backend/v1/graphql")
+	if err != nil {
+		return nil
+	}
+	if asciiHost, err := idna.Lookup.ToASCII(u.Hostname()); err == nil && asciiHost != "" {
+		if port := u.Port(); port != "" {
+			u.Host = asciiHost + ":" + port
+		} else {
+			u.Host = asciiHost
+		}
+	}
+	const query = `query VersionedRepos { capitalVersionedRepositories { repository_url } }`
+	reqBody, err := json.Marshal(map[string]any{"query": query})
+	if err != nil {
+		return nil
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), bytes.NewReader(reqBody))
+	if err != nil {
+		return nil
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil
+	}
+	var payload struct {
+		Data struct {
+			Items []struct {
+				RepositoryURL string `json:"repository_url"`
+			} `json:"capitalVersionedRepositories"`
+		} `json:"data"`
+		Errors []struct {
+			Message string `json:"message"`
+		} `json:"errors"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 512<<10)).Decode(&payload); err != nil {
+		return nil
+	}
+	if len(payload.Errors) > 0 {
+		return nil
+	}
+	var out []string
+	for _, it := range payload.Data.Items {
+		if s := strings.TrimSpace(it.RepositoryURL); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func (c *Collector) fetchGiteaBranchesFor(ctx context.Context, cfg PluginConfig, owner, repo string) map[string]giteaBranch {
+	var list []giteaBranch
+	path := fmt.Sprintf("/api/v1/repos/%s/%s/branches?limit=50", url.PathEscape(owner), url.PathEscape(repo))
+	if _, err := c.giteaGetJSON(ctx, cfg, path, &list); err != nil {
+		return nil
+	}
+	out := make(map[string]giteaBranch, len(list))
+	for _, b := range list {
+		out[b.Name] = b
+	}
+	return out
+}
+
+func (c *Collector) fetchGiteaFileFor(ctx context.Context, cfg PluginConfig, owner, repo, filePath, ref string) ([]byte, error) {
+	var payload struct {
+		Content  string `json:"content"`
+		Encoding string `json:"encoding"`
+	}
+	path := fmt.Sprintf("/api/v1/repos/%s/%s/contents/%s?ref=%s",
+		url.PathEscape(owner), url.PathEscape(repo), filePath, url.QueryEscape(ref))
+	if _, err := c.giteaGetJSON(ctx, cfg, path, &payload); err != nil {
+		return nil, err
+	}
+	if payload.Encoding == "base64" {
+		cleaned := strings.ReplaceAll(payload.Content, "\n", "")
+		return base64.StdEncoding.DecodeString(cleaned)
+	}
+	return []byte(payload.Content), nil
+}
+
+func (c *Collector) fetchGiteaLatestTag(ctx context.Context, cfg PluginConfig, owner, repo string) string {
+	var tags []struct {
+		Name string `json:"name"`
+	}
+	path := fmt.Sprintf("/api/v1/repos/%s/%s/tags?limit=5", url.PathEscape(owner), url.PathEscape(repo))
+	if _, err := c.giteaGetJSON(ctx, cfg, path, &tags); err != nil || len(tags) == 0 {
+		return ""
+	}
+	return strings.TrimPrefix(strings.TrimSpace(tags[0].Name), "v")
+}
+
+func (c *Collector) fetchGiteaServiceRuns(ctx context.Context, cfg PluginConfig, owner, repo string) map[string]*CIRunInfo {
+	var payload struct {
+		WorkflowRuns []struct {
+			ID           int64  `json:"id"`
+			Name         string `json:"name"`
+			HeadBranch   string `json:"head_branch"`
+			HeadSHA      string `json:"head_sha"`
+			RunNumber    int64  `json:"run_number"`
+			DisplayTitle string `json:"display_title"`
+			Status       string `json:"status"`
+			WorkflowID   string `json:"workflow_id"`
+			URL          string `json:"url"`
+			UpdatedAt    string `json:"updated_at"`
+		} `json:"workflow_runs"`
+	}
+	path := fmt.Sprintf("/api/v1/repos/%s/%s/actions/tasks?limit=40", url.PathEscape(owner), url.PathEscape(repo))
+	if _, err := c.giteaGetJSON(ctx, cfg, path, &payload); err != nil {
+		return nil
+	}
+	type branchAgg struct {
+		isRelease bool
+		runNumber int64
+		info      *CIRunInfo
+	}
+	statusRank := func(st string) int {
+		switch st {
+		case "failure", "timed_out":
+			return 5
+		case "running", "waiting", "queued", "in_progress":
+			return 4
+		case "cancelled":
+			return 3
+		case "success":
+			return 2
+		case "skipped":
+			return 1
+		default:
+			return 0
+		}
+	}
+	agg := make(map[string]*branchAgg)
+	for _, r := range payload.WorkflowRuns {
+		st := strings.ToLower(r.Status)
+		if st == "skipped" {
+			continue
+		}
+		isRel := strings.Contains(strings.ToLower(r.WorkflowID), "release")
+		cur, exists := agg[r.HeadBranch]
+		if !exists || (isRel && !cur.isRelease) || (isRel == cur.isRelease && r.RunNumber > cur.runNumber) {
+			agg[r.HeadBranch] = &branchAgg{
+				isRelease: isRel,
+				runNumber: r.RunNumber,
+				info: &CIRunInfo{
+					Workflow:  r.WorkflowID,
+					Status:    st,
+					RunNumber: r.RunNumber,
+					HeadSHA:   shortSHA(r.HeadSHA),
+					Title:     firstLine(r.DisplayTitle),
+					URL:       r.URL,
+					UpdatedAt: r.UpdatedAt,
+				},
+			}
+			continue
+		}
+		if isRel == cur.isRelease && r.RunNumber == cur.runNumber && statusRank(st) > statusRank(cur.info.Status) {
+			cur.info.Status = st
+			if r.URL != "" {
+				cur.info.URL = r.URL
+			}
+		}
+	}
+	out := make(map[string]*CIRunInfo, len(agg))
+	for br, a := range agg {
+		out[br] = a.info
+	}
+	return out
+}
+
+func (c *Collector) githubGetJSON(ctx context.Context, cfg PluginConfig, apiURL string, out any) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	if cfg.GitHubToken != "" {
+		req.Header.Set("Authorization", "Bearer "+cfg.GitHubToken)
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	return json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(out)
+}
+
+func (c *Collector) fetchGitHubBranches(ctx context.Context, cfg PluginConfig, owner, repo string) map[string]giteaBranch {
+	var list []struct {
+		Name   string `json:"name"`
+		Commit struct {
+			SHA string `json:"sha"`
+		} `json:"commit"`
+	}
+	apiURL := fmt.Sprintf("https://api.github.com/repos/%s/%s/branches?per_page=30", url.PathEscape(owner), url.PathEscape(repo))
+	if err := c.githubGetJSON(ctx, cfg, apiURL, &list); err != nil {
+		return nil
+	}
+	out := make(map[string]giteaBranch, len(list))
+	for _, b := range list {
+		var gb giteaBranch
+		gb.Name = b.Name
+		gb.Commit.ID = b.Commit.SHA
+		out[b.Name] = gb
+	}
+	return out
+}
+
+func (c *Collector) fetchGitHubFile(ctx context.Context, cfg PluginConfig, owner, repo, filePath, ref string) ([]byte, error) {
+	var payload struct {
+		Content  string `json:"content"`
+		Encoding string `json:"encoding"`
+	}
+	apiURL := fmt.Sprintf("https://api.github.com/repos/%s/%s/contents/%s?ref=%s",
+		url.PathEscape(owner), url.PathEscape(repo), filePath, url.QueryEscape(ref))
+	if err := c.githubGetJSON(ctx, cfg, apiURL, &payload); err != nil {
+		return nil, err
+	}
+	if payload.Encoding == "base64" {
+		cleaned := strings.ReplaceAll(payload.Content, "\n", "")
+		return base64.StdEncoding.DecodeString(cleaned)
+	}
+	return []byte(payload.Content), nil
+}
+
+func (c *Collector) fetchGitHubRepoRuns(ctx context.Context, cfg PluginConfig, owner, repo string) map[string]*CIRunInfo {
+	var payload struct {
+		WorkflowRuns []struct {
+			Name       string `json:"name"`
+			HeadBranch string `json:"head_branch"`
+			HeadSHA    string `json:"head_sha"`
+			RunNumber  int64  `json:"run_number"`
+			Status     string `json:"status"`
+			Conclusion string `json:"conclusion"`
+			HTMLURL    string `json:"html_url"`
+			UpdatedAt  string `json:"updated_at"`
+		} `json:"workflow_runs"`
+	}
+	apiURL := fmt.Sprintf("https://api.github.com/repos/%s/%s/actions/runs?per_page=15", url.PathEscape(owner), url.PathEscape(repo))
+	if err := c.githubGetJSON(ctx, cfg, apiURL, &payload); err != nil {
+		return nil
+	}
+	out := make(map[string]*CIRunInfo)
+	for _, r := range payload.WorkflowRuns {
+		if _, exists := out[r.HeadBranch]; exists {
+			continue
+		}
+		st := strings.ToLower(r.Status)
+		if st == "completed" && r.Conclusion != "" {
+			st = strings.ToLower(r.Conclusion)
+		}
+		out[r.HeadBranch] = &CIRunInfo{
+			Workflow:  r.Name,
+			Status:    st,
+			RunNumber: r.RunNumber,
+			HeadSHA:   shortSHA(r.HeadSHA),
+			URL:       r.HTMLURL,
+			UpdatedAt: r.UpdatedAt,
+		}
+	}
+	return out
+}
+
+func parseManifestYAMLFields(raw []byte) (version, displayName, description string) {
+	for _, line := range strings.Split(string(raw), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "version:") && version == "" {
+			version = strings.Trim(strings.TrimSpace(strings.TrimPrefix(trimmed, "version:")), `"'`)
+		} else if strings.HasPrefix(trimmed, "display_name:") && displayName == "" {
+			displayName = strings.Trim(strings.TrimSpace(strings.TrimPrefix(trimmed, "display_name:")), `"'`)
+		} else if strings.HasPrefix(trimmed, "description:") && description == "" {
+			description = strings.Trim(strings.TrimSpace(strings.TrimPrefix(trimmed, "description:")), `"'`)
+		}
+	}
+	return version, displayName, description
+}
+
+func parsePackageJSONVersion(raw []byte) (version, description string) {
+	var pkg struct {
+		Version     string `json:"version"`
+		Description string `json:"description"`
+	}
+	if json.Unmarshal(raw, &pkg) != nil {
+		return "", ""
+	}
+	return strings.TrimSpace(pkg.Version), strings.TrimSpace(pkg.Description)
+}
+
+func parseLernaJSONVersion(raw []byte) string {
+	var lj struct {
+		Version string `json:"version"`
+	}
+	if json.Unmarshal(raw, &lj) != nil {
+		return ""
+	}
+	v := strings.TrimSpace(lj.Version)
+	if strings.EqualFold(v, "independent") {
+		return ""
+	}
+	return v
+}
+
+func stripTrailingVersion(title string) string {
+	t := strings.TrimSpace(title)
+	if idx := strings.LastIndex(t, " v"); idx > 0 {
+		suffix := t[idx+2:]
+		if len(suffix) > 0 && suffix[0] >= '0' && suffix[0] <= '9' {
+			return strings.TrimSpace(t[:idx])
+		}
+	}
+	return t
+}
+
+func pickBestLegalCheckVersion(versions ...string) string {
+	best := ""
+	for _, raw := range versions {
+		v := strings.TrimSpace(raw)
+		if v == "" {
+			continue
+		}
+		if best == "" || compareBaseSemver(v, best) > 0 {
+			best = v
+		}
+	}
+	return best
+}
+
+func (c *Collector) inspectServiceRepo(ctx context.Context, cfg PluginConfig, ref serviceRepoRef) ComponentRelease {
+	svc := ComponentRelease{
+		ID:       ref.Owner + "/" + ref.Name,
+		Kind:     "service",
+		Slug:     ref.Name,
+		RepoName: ref.Name,
+		RepoURL:  ref.HTMLURL,
+		Title:    ref.Name,
+		Dev:      ContourState{Contour: "dev", Branch: "dev"},
+		Testnet:  ContourState{Contour: "testnet", Branch: "testnet"},
+		Prod:     ContourState{Contour: "prod", Branch: "main"},
+	}
+
+	var branches map[string]giteaBranch
+	var runs map[string]*CIRunInfo
+	var latestTag string
+	var readFile func(filePath, branch string) ([]byte, error)
+
+	if ref.Provider == "github" {
+		branches = c.fetchGitHubBranches(ctx, cfg, ref.Owner, ref.Name)
+		runs = c.fetchGitHubRepoRuns(ctx, cfg, ref.Owner, ref.Name)
+		readFile = func(filePath, branch string) ([]byte, error) {
+			return c.fetchGitHubFile(ctx, cfg, ref.Owner, ref.Name, filePath, branch)
+		}
+	} else {
+		branches = c.fetchGiteaBranchesFor(ctx, cfg, ref.Owner, ref.Name)
+		runs = c.fetchGiteaServiceRuns(ctx, cfg, ref.Owner, ref.Name)
+		latestTag = c.fetchGiteaLatestTag(ctx, cfg, ref.Owner, ref.Name)
+		readFile = func(filePath, branch string) ([]byte, error) {
+			return c.fetchGiteaFileFor(ctx, cfg, ref.Owner, ref.Name, filePath, branch)
+		}
+	}
+
+	if _, hasMain := branches["main"]; !hasMain {
+		if _, hasMaster := branches["master"]; hasMaster {
+			svc.Prod.Branch = "master"
+		}
+	}
+
+	manifestTitle := ""
+	readBranchVersion := func(branch string) string {
+		if raw, err := readFile("manifest.yaml", branch); err == nil {
+			ver, disp, desc := parseManifestYAMLFields(raw)
+			if disp != "" && manifestTitle == "" {
+				manifestTitle = disp
+			}
+			if desc != "" && svc.Description == "" {
+				svc.Description = desc
+			}
+			if ver != "" {
+				return ver
+			}
+		}
+		if raw, err := readFile("package.json", branch); err == nil {
+			ver, desc := parsePackageJSONVersion(raw)
+			if desc != "" && svc.Description == "" {
+				svc.Description = desc
+			}
+			if ver != "" {
+				return ver
+			}
+		}
+		if raw, err := readFile("lerna.json", branch); err == nil {
+			if ver := parseLernaJSONVersion(raw); ver != "" {
+				return ver
+			}
+		}
+		if raw, err := readFile("packages/"+ref.Name+"/package.json", branch); err == nil {
+			if ver, _ := parsePackageJSONVersion(raw); ver != "" {
+				return ver
+			}
+		}
+		return ""
+	}
+
+	fillBranch := func(cs *ContourState) {
+		if b, ok := branches[cs.Branch]; ok {
+			cs.GitSHA = shortSHA(b.Commit.ID)
+			cs.GitCommitMessage = firstLine(b.Commit.Message)
+			cs.GitCommitAt = b.Commit.Timestamp
+			cs.GitVersion = readBranchVersion(cs.Branch)
+			if cs.GitVersion == "" && cs.Contour == "prod" && latestTag != "" {
+				cs.GitVersion = latestTag
+			}
+		}
+		if runs != nil && runs[cs.Branch] != nil {
+			cs.LatestCI = runs[cs.Branch]
+		}
+	}
+
+	fillBranch(&svc.Dev)
+	fillBranch(&svc.Testnet)
+	fillBranch(&svc.Prod)
+
+	if checkVer := pickBestLegalCheckVersion(svc.Dev.GitVersion, svc.Testnet.GitVersion, svc.Prod.GitVersion, latestTag); checkVer != "" {
+		svc.LegalVersion = c.fetchLegalVersionCheck(ctx, cfg.CoreProdURL, svc.RepoURL, checkVer)
+	}
+
+	if manifestTitle != "" {
+		svc.Title = fmt.Sprintf("Плагин %s (%s)", manifestTitle, ref.Name)
+	} else if svc.LegalVersion != nil && strings.TrimSpace(svc.LegalVersion.ComponentTitle) != "" {
+		svc.Title = stripTrailingVersion(svc.LegalVersion.ComponentTitle)
+	}
+
+	return svc
 }

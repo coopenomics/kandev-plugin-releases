@@ -118,6 +118,9 @@ func (p *ReleasesPlugin) loadConfig(ctx context.Context) PluginConfig {
 			if s := strVal(raw, "github_repo"); s != "" {
 				cfg.GitHubRepo = s
 			}
+			if _, hasExtra := raw["extra_repos"]; hasExtra {
+				cfg.ExtraRepos = strVal(raw, "extra_repos")
+			}
 			if s := strVal(raw, "prometheus_textfile_path"); s != "" {
 				cfg.PrometheusTextfilePath = s
 			}
@@ -180,7 +183,8 @@ func (p *ReleasesPlugin) PollNow(ctx context.Context) *ReleaseMatrix {
 	}()
 
 	cfg := p.loadConfig(ctx)
-	m := p.collector.Collect(ctx, cfg)
+	wsRepos := p.collectWorkspaceRepoURLs(ctx)
+	m := p.collector.Collect(ctx, cfg, wsRepos)
 	EvaluateMatrix(ctx, p.store, m, time.Now())
 
 	promText := RenderPrometheusMetrics(m)
@@ -208,6 +212,42 @@ func (p *ReleasesPlugin) GetCachedMatrix(ctx context.Context) *ReleaseMatrix {
 		return m
 	}
 	return p.PollNow(ctx)
+}
+
+// collectWorkspaceRepoURLs gathers remote URLs of repositories registered across Kandev workspaces
+// so Collector can automatically discover tracked services linked to Blagorost components.
+func (p *ReleasesPlugin) collectWorkspaceRepoURLs(ctx context.Context) []string {
+	host := p.Host()
+	if host == nil {
+		return nil
+	}
+	workspaces, _, err := host.Workspaces().List(ctx, pluginsdk.Page{Limit: 100})
+	if err != nil || len(workspaces) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool)
+	var out []string
+	for _, ws := range workspaces {
+		repos, _, err := host.Repositories().List(ctx, ws.ID, pluginsdk.Page{Limit: 200})
+		if err != nil {
+			continue
+		}
+		for _, r := range repos {
+			u := strings.TrimSpace(r.RemoteURL)
+			if u == "" && r.ProviderHost != "" && r.OwnerOrProject != "" && r.ProviderName != "" {
+				u = fmt.Sprintf("https://%s/%s/%s", strings.TrimRight(r.ProviderHost, "/"), r.OwnerOrProject, r.ProviderName)
+			}
+			if u == "" {
+				continue
+			}
+			key := strings.ToLower(u)
+			if !seen[key] {
+				seen[key] = true
+				out = append(out, u)
+			}
+		}
+	}
+	return out
 }
 
 // HandleAction serves authenticated UI actions declared in manifest.yaml.

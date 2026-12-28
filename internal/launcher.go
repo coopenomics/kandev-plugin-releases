@@ -269,12 +269,23 @@ func buildAuditAllPrompt(m *ReleaseMatrix, req LaunchAgentRequest) string {
 
 	b.WriteString("\n### Приложения каталога\n")
 	var devOnly []string
+	var services []ComponentRelease
 	for _, app := range m.Apps {
+		if app.Kind == "service" {
+			services = append(services, app)
+			continue
+		}
 		if app.Dev.GitSHA == "" && app.Testnet.CatalogVersion == "" && app.Prod.CatalogVersion == "" {
 			devOnly = append(devOnly, fmt.Sprintf("%s (%s)", app.ID, dash(app.Dev.CatalogVersion)))
 			continue
 		}
 		writeComp(app)
+	}
+	if len(services) > 0 {
+		b.WriteString("\n### Сервисы и плагины\n")
+		for _, svc := range services {
+			writeComp(svc)
+		}
 	}
 	if len(devOnly) > 0 {
 		fmt.Fprintf(&b, "\n*Только в dev-каталоге (без репо/testnet/prod):* %s\n", strings.Join(devOnly, ", "))

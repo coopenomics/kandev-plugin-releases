@@ -524,7 +524,13 @@
             `Сводка: всего=${s.total || 0}, сбои=${s.red_count || 0}, отстают=${s.yellow_count || 0}, синхронно=${s.green_count || 0} | npm mono: latest=${(m.npm && m.npm.latest) || "—"}, dev=${(m.npm && m.npm.dev) || "—"}`,
           ];
           const comps = [m.core, ...(m.apps || [])].filter(
-            (c) => c && (c.kind === "core" || (c.dev && c.dev.git_sha) || (c.testnet && c.testnet.catalog_version) || (c.prod && c.prod.catalog_version))
+            (c) =>
+              c &&
+              (c.kind === "core" ||
+                c.kind === "service" ||
+                (c.dev && c.dev.git_sha) ||
+                (c.testnet && c.testnet.catalog_version) ||
+                (c.prod && c.prod.catalog_version))
           );
           for (const c of comps) {
             lines.push(`• ${c.title || c.slug} (${c.id}): [${c.overall_color}] dev=${(c.dev && (c.dev.git_version || c.dev.catalog_version)) || "—"} | test=${(c.testnet && (c.testnet.catalog_version || c.testnet.live_version || c.testnet.git_version)) || "—"} | prod=${(c.prod && (c.prod.catalog_version || c.prod.live_version || c.prod.git_version)) || "—"}`);
@@ -643,6 +649,7 @@
             return list.filter(
               (c) =>
                 c.kind === "core" ||
+                (c.kind === "service" && ((c.dev && c.dev.git_sha) || (c.testnet && c.testnet.git_sha) || (c.prod && c.prod.git_sha))) ||
                 (c.dev && c.dev.git_sha) ||
                 (c.testnet && c.testnet.catalog_version) ||
                 (c.prod && c.prod.catalog_version)
@@ -653,8 +660,9 @@
 
         const renderContourCell = (comp, cs) => {
           const isCore = comp.kind === "core";
+          const isService = comp.kind === "service";
           const color = (cs && cs.color) || "gray";
-          const mainV = primaryVer(cs, isCore);
+          const mainV = primaryVer(cs, isCore || isService);
           const subLines = [];
           if (isCore) {
             if (cs.contour !== "dev" && cs.git_version) {
@@ -664,6 +672,10 @@
               subLines.push(`узел: ${cs.live_version}`);
             } else if (cs.live_error) {
               subLines.push(`узел: недоступен`);
+            }
+          } else if (isService) {
+            if (cs.git_sha) {
+              subLines.push(`${cs.branch}: ${cs.git_sha}`);
             }
           } else {
             if (cs.git_version && cs.catalog_version && cs.git_version !== cs.catalog_version) {
@@ -712,6 +724,7 @@
         const renderRow = (comp) => {
           const isExpanded = expandedId === comp.id;
           const isCore = comp.kind === "core";
+          const isService = comp.kind === "service";
           const blockers = comp.blockers || [];
           const hasRed = comp.overall_color === "red";
 
@@ -733,7 +746,8 @@
                   },
                   h("span", { className: `kpr-dot kpr-dot-${comp.overall_color || "gray"}` }),
                   h("span", null, comp.title || comp.slug),
-                  isCore ? h("span", { className: "kpr-pill kpr-pill-blue", style: { padding: "0.05rem 0.4rem", fontSize: "0.65rem" } }, "ЯДРО") : null
+                  isCore ? h("span", { className: "kpr-pill kpr-pill-blue", style: { padding: "0.05rem 0.4rem", fontSize: "0.65rem" } }, "ЯДРО") : null,
+                  isService ? h("span", { className: "kpr-pill kpr-pill-gray", style: { padding: "0.05rem 0.4rem", fontSize: "0.65rem" } }, "СЕРВИС") : null
                 ),
                 h("div", { className: "kpr-comp-id" }, comp.id),
                 comp.legal_version &&
@@ -851,7 +865,9 @@
                           cs.git_commit_message ? h("div", { className: "kpr-meta" }, cs.git_commit_message) : null,
                           comp.kind === "app"
                             ? h("div", null, `Каталог: ${cs.catalog_version || "—"} (${fmtTime(cs.catalog_updated_at)})`)
-                            : h("div", null, `Узел /version: ${cs.live_version || cs.live_error || "—"}`),
+                            : comp.kind === "core"
+                              ? h("div", null, `Узел /version: ${cs.live_version || cs.live_error || "—"}`)
+                              : null,
                           cs.drift_detected
                             ? h("div", { style: { color: "#ef4444" } }, `Дрейф: ${cs.drift_minutes || 0} мин (с ${fmtTime(cs.drift_since)})`)
                             : null,

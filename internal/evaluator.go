@@ -29,14 +29,20 @@ func EvaluateMatrix(ctx context.Context, store *Store, m *ReleaseMatrix, now tim
 		activeDrifts[driftKey("mono", "prod", "drift")] = true
 	}
 	for i := range m.Apps {
-		collectAppDrifts(&m.Apps[i])
+		if m.Apps[i].Kind == "app" {
+			collectAppDrifts(&m.Apps[i])
+		}
 	}
 
 	firstSeen, _ := store.SyncDriftStates(ctx, activeDrifts, now)
 
-	// Pass 2: evaluate each app first so core can count apps waiting on mono -dev SDK.
+	// Pass 2: evaluate each app/service first so core can count apps waiting on mono -dev SDK.
 	appsWaitingCore := 0
 	for i := range m.Apps {
+		if m.Apps[i].Kind == "service" {
+			evaluateService(&m.Apps[i], firstSeen, now)
+			continue
+		}
 		evaluateApp(&m.Apps[i], m.Npm, firstSeen, now)
 		for _, bl := range m.Apps[i].Blockers {
 			if bl.Kind == "dev_sdk_waiting_core" || bl.Kind == "dev_sdk_blocked_main" {
@@ -375,6 +381,84 @@ func effectiveAppVer(cs *ContourState) string {
 		return cs.CatalogVersion
 	}
 	return cs.GitVersion
+}
+
+func evaluateService(svc *ComponentRelease, _ map[string]time.Time, _ time.Time) {
+	svc.Blockers = nil
+
+	evalBranch := func(cs *ContourState) {
+		if cs.GitSHA == "" {
+			cs.Color = ColorGray
+			cs.Reason = fmt.Sprintf("Нет ветки %s", cs.Branch)
+			return
+		}
+		if isCIRunning(cs.LatestCI) {
+			cs.Color = ColorBlue
+			cs.Reason = fmt.Sprintf("Сборка %s выполняется", cs.LatestCI.Workflow)
+			return
+		}
+		if isCIFailed(cs.LatestCI) {
+			cs.Color = ColorRed
+			cs.Reason = fmt.Sprintf("Упал CI (%s #%d)", cs.LatestCI.Workflow, cs.LatestCI.RunNumber)
+			svc.Blockers = append(svc.Blockers, Blocker{
+				Kind:     "ci_failed",
+				Severity: "critical",
+				Contour:  cs.Contour,
+				Label:    fmt.Sprintf("CI упал (%s)", cs.Contour),
+				Details:  fmt.Sprintf("Workflow %s на ветке %s завершился с ошибкой.", cs.LatestCI.Workflow, cs.Branch),
+				URL:      cs.LatestCI.URL,
+			})
+			return
+		}
+
+		switch cs.Contour {
+		case "dev":
+			target := &svc.Testnet
+			targetLabel := "testnet"
+			if target.GitSHA == "" {
+				target = &svc.Prod
+				targetLabel = svc.Prod.Branch
+			}
+			if target.GitSHA != "" && cs.GitSHA != target.GitSHA {
+				if cs.GitVersion != "" && target.GitVersion != "" && compareBaseSemver(cs.GitVersion, target.GitVersion) < 0 {
+					cs.Color = ColorYellow
+					cs.Reason = fmt.Sprintf("Отстаёт от %s (%s < %s)", targetLabel, cs.GitVersion, target.GitVersion)
+				} else if !isAutoDepsBotCommit(cs.GitCommitMessage) {
+					cs.Color = ColorYellow
+					cs.Reason = fmt.Sprintf("Есть правки в dev, не в %s", targetLabel)
+				} else {
+					cs.Color = ColorGreen
+					cs.Reason = fmt.Sprintf("Синхронизировано с %s", targetLabel)
+				}
+			} else {
+				cs.Color = ColorGreen
+				cs.Reason = "Синхронизировано"
+			}
+		case "testnet":
+			cs.Color = ColorGreen
+			cs.Reason = "Актуально в testnet"
+		case "prod":
+			if svc.Testnet.GitSHA != "" && svc.Testnet.GitSHA != cs.GitSHA &&
+				svc.Testnet.GitVersion != "" && cs.GitVersion != "" &&
+				compareBaseSemver(svc.Testnet.GitVersion, cs.GitVersion) > 0 {
+				cs.Color = ColorYellow
+				cs.Reason = fmt.Sprintf("Отстаёт от testnet (%s → %s)", cs.GitVersion, svc.Testnet.GitVersion)
+			} else {
+				cs.Color = ColorGreen
+				cs.Reason = fmt.Sprintf("Актуально в %s", cs.Branch)
+			}
+		}
+	}
+
+	evalBranch(&svc.Dev)
+	evalBranch(&svc.Testnet)
+	evalBranch(&svc.Prod)
+
+	legalColor := evaluateLegalVersion(svc)
+
+	svc.OverallColor = worstColor(svc.Dev.Color, svc.Testnet.Color, svc.Prod.Color, legalColor)
+	svc.NeedsAction = svc.OverallColor == ColorRed || svc.OverallColor == ColorYellow || hasActiveBlocker(svc.Blockers)
+	svc.SummaryBrief = buildSummaryBrief(svc)
 }
 
 func evaluateCore(core *ComponentRelease, npm NpmDistTags, appsWaitingCore int, firstSeen map[string]time.Time, now time.Time) {

@@ -14,6 +14,7 @@ type PluginConfig struct {
 	CoreProdURL            string `json:"core_prod_url"`
 	GitHubRepo             string `json:"github_repo"`
 	GitHubToken            string `json:"-"`
+	ExtraRepos             string `json:"extra_repos"`
 	PrometheusTextfilePath string `json:"prometheus_textfile_path"`
 	PollIntervalSeconds    int    `json:"poll_interval_seconds"`
 	HasGiteaToken          bool   `json:"has_gitea_token"`
@@ -30,6 +31,7 @@ func DefaultConfig() PluginConfig {
 		CoreTestnetURL:         "https://testnet.coopenomics.world",
 		CoreProdURL:            "https://лк.цифровой-кооператив.рф",
 		GitHubRepo:             "coopenomics/mono",
+		ExtraRepos:             "C9S/parser2, C9S/provider, C9S/apps-catalog, https://github.com/coopenomics/kandev-plugin-blago, https://github.com/coopenomics/kandev-plugin-releases",
 		PrometheusTextfilePath: "/var/lib/node_exporter/textfile_collector/blago_releases.prom",
 		PollIntervalSeconds:    180,
 	}
@@ -139,10 +141,10 @@ type DevSDKDependency struct {
 	Version string `json:"version"`
 }
 
-// ComponentRelease is one row in the release matrix (either mono core or a catalog app).
+// ComponentRelease is one row in the release matrix (mono core, catalog app, or service/plugin).
 type ComponentRelease struct {
-	ID            string             `json:"id"`   // "mono" or "@voskhod/chatcoop"
-	Kind          string             `json:"kind"` // "core" | "app"
+	ID            string             `json:"id"`   // "mono", "@voskhod/chatcoop", or "C9S/parser2"
+	Kind          string             `json:"kind"` // "core" | "app" | "service"
 	Slug          string             `json:"slug"` // "mono" or "chatcoop"
 	RepoName      string             `json:"repo_name"`
 	RepoURL       string             `json:"repo_url"`
